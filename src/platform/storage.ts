@@ -203,6 +203,9 @@ export const organizeSnoozeUntilItem = /*#__PURE__*/ defineItem<number>(
 /** Timestamp (ms epoch) of the last periodic Autopilot check for liked YouTube videos. */
 export const ytLikedCheckedAtItem = /*#__PURE__*/ defineItem<number>('session:ytLikedCheckedAt', 0);
 
+/** Timestamp (ms epoch) until which YouTube network fetches pause after a rate-limit or redirect block. */
+export const ytBlockedUntilItem = /*#__PURE__*/ defineItem<number>('session:ytBlockedUntil', 0);
+
 /** Tab IDs opened in the background from another tab (Ctrl+click, middle-click, etc.) in this session. */
 export const bgOpenedTabsItem = /*#__PURE__*/ defineItem<number[]>('session:bgOpenedTabs', []);
 
@@ -286,7 +289,23 @@ function editItem<T, R = void>(
 }
 
 const AI_LOCK_NAME = 'td:on-device-ai';
+const YT_LOCK_NAME = 'td:youtube-fetch';
 const AI_CONTROL_CHANNEL = 'td:ai-control';
+
+async function withNamedLock<T>(
+  name: string,
+  ifAvailable: boolean,
+  action: () => Promise<T>,
+): Promise<{ readonly acquired: true; readonly value: T } | { readonly acquired: false }> {
+  const locks = webLocks();
+  if (locks !== undefined) {
+    return locks.request(name, { ifAvailable }, async (lock) => {
+      if (lock === null) return { acquired: false as const };
+      return { acquired: true as const, value: await action() };
+    });
+  }
+  return { acquired: true, value: await action() };
+}
 
 /**
  * Coordinates exclusive access to Chrome's on-device AI (`LanguageModel`) across the side panel
@@ -294,18 +313,22 @@ const AI_CONTROL_CHANNEL = 'td:ai-control';
  * background autopilot immediately skips when another context is already using the GPU, and
  * closing the side panel mid-run automatically releases the lock without waiting on a TTL.
  */
-export async function withAiLock<T>(
+export function withAiLock<T>(
   ifAvailable: boolean,
   action: () => Promise<T>,
 ): Promise<{ readonly acquired: true; readonly value: T } | { readonly acquired: false }> {
-  const locks = webLocks();
-  if (locks !== undefined) {
-    return locks.request(AI_LOCK_NAME, { ifAvailable }, async (lock) => {
-      if (lock === null) return { acquired: false as const };
-      return { acquired: true as const, value: await action() };
-    });
-  }
-  return { acquired: true, value: await action() };
+  return withNamedLock(AI_LOCK_NAME, ifAvailable, action);
+}
+
+/**
+ * Serializes optional YouTube network fetches across the side panel and background service worker
+ * so both contexts never race and double-fetch the same YouTube watch pages simultaneously.
+ */
+export function withYouTubeLock<T>(
+  ifAvailable: boolean,
+  action: () => Promise<T>,
+): Promise<{ readonly acquired: true; readonly value: T } | { readonly acquired: false }> {
+  return withNamedLock(YT_LOCK_NAME, ifAvailable, action);
 }
 
 /**

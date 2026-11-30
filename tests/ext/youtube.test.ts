@@ -37,6 +37,7 @@ import {
   readSettings,
   readYouTubeDurations,
   saveSettings,
+  ytBlockedUntilItem,
   ytLikedCheckedAtItem,
 } from '../../src/platform/storage';
 import { keepKey } from '../../src/core/scoring';
@@ -55,8 +56,11 @@ import {
   removeYouTubePermission,
   requestYouTubePermission,
   resetYouTubeFetcher,
+  resolveLikedYouTubePlaylist,
   resolveLikedYouTubeVideos,
   resolveYouTubeDurations,
+  YT_BG_BATCH_COOLDOWN_MS,
+  YT_BLOCKED_COOLDOWN_MS,
   YOUTUBE_ORIGIN,
   type YouTubePermissionApi,
 } from '../../src/platform/youtube';
@@ -925,6 +929,268 @@ describe('YouTube liked-video detection, shared permissions, Declutter 1-click, 
     const third = await autopilot.run();
     expect(third.closedTabs).toBe(3);
     expect(removeSpy).toHaveBeenCalledWith([1, 2, 5]);
+    vi.unstubAllGlobals();
+  });
+});
+
+describe('YouTube CORS redirect prevention, circuit breaker cooldown, and rate-limit safety', () => {
+  const grantedPermApi: YouTubePermissionApi = {
+    permissions: {
+      contains: vi.fn().mockResolvedValue(true),
+      request: vi.fn().mockResolvedValue(true),
+      remove: vi.fn().mockResolvedValue(true),
+    },
+  };
+
+  it('passes redirect:manual on every YouTube fetch and trips shared cooldown immediately on opaqueredirect (/sorry/index)', async () => {
+    const opaqueRedirect = { ok: false, type: 'opaqueredirect', status: 0 } as unknown as Response;
+    const fetchSpy = vi.fn().mockResolvedValue(opaqueRedirect);
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const tabs = [
+      makeTab(1, 'https://www.youtube.com/watch?v=SorryVid001'),
+      makeTab(2, 'https://www.youtube.com/watch?v=SorryVid002'),
+      makeTab(3, 'https://www.youtube.com/watch?v=SorryVid003'),
+      makeTab(4, 'https://www.youtube.com/watch?v=SorryVid004'),
+    ];
+
+    const resolved = await resolveYouTubeDurations(tabs, {
+      now: NOW,
+      paceMs: 0,
+      permissionApi: grantedPermApi,
+    });
+    expect(resolved.size).toBe(0);
+    // Video #1 tried omit -> opaqueredirect, then include -> opaqueredirect, then tripped circuit breaker.
+    // Videos #2..#4 were NEVER fetched!
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe('https://www.youtube.com/watch?v=SorryVid001');
+    expect(fetchSpy.mock.calls[0]?.[1]).toMatchObject({ credentials: 'omit', redirect: 'manual' });
+    expect(fetchSpy.mock.calls[1]?.[1]).toMatchObject({
+      credentials: 'include',
+      redirect: 'manual',
+    });
+    expect(await ytBlockedUntilItem.getValue()).toBe(NOW + YT_BLOCKED_COOLDOWN_MS);
+
+    // Subsequent background duration and liked-playlist calls make ZERO network requests during cooldown.
+    fetchSpy.mockClear();
+    await resolveYouTubeDurations(tabs, {
+      now: NOW + 5 * 60_000,
+      paceMs: 0,
+      permissionApi: grantedPermApi,
+    });
+    const bgLiked = await resolveLikedYouTubePlaylist(tabs, {
+      now: NOW + 5 * 60_000,
+      permissionApi: grantedPermApi,
+    });
+    expect(bgLiked.size).toBe(0);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // An explicit manual probe (respectCooldown: false) clears cooldown once YouTube succeeds again.
+    fetchSpy.mockResolvedValue({
+      ok: true,
+      text: async () => '{"videoDetails":{"lengthSeconds":"240","isLiveContent":false}}',
+    });
+    const manual = await resolveYouTubeDurations([tabs[0]!], {
+      now: NOW + 5 * 60_000,
+      respectCooldown: false,
+      paceMs: 0,
+      permissionApi: grantedPermApi,
+    });
+    expect(manual.get('SorryVid001')).toBe(240);
+    expect(await ytBlockedUntilItem.getValue()).toBe(0);
+    vi.unstubAllGlobals();
+  });
+
+  it('remembers EU consent redirects on omit so subsequent videos use include directly without 2x traffic', async () => {
+    const fetchSpy = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, type: 'opaqueredirect', status: 0 })
+      .mockResolvedValueOnce({
+        ok: true,
+        text: async () => '{"videoDetails":{"lengthSeconds":"180","isLiveContent":false}}',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        text: async () => '{"videoDetails":{"lengthSeconds":"360","isLiveContent":false}}',
+      });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const tabs = [
+      makeTab(1, 'https://www.youtube.com/watch?v=EuConsent01'),
+      makeTab(2, 'https://www.youtube.com/watch?v=EuConsent02'),
+    ];
+    const resolved = await resolveYouTubeDurations(tabs, {
+      now: NOW,
+      paceMs: 0,
+      permissionApi: grantedPermApi,
+    });
+    expect(resolved.get('EuConsent01')).toBe(180);
+    expect(resolved.get('EuConsent02')).toBe(360);
+    // Video 1: omit (opaqueredirect) + include (200). Video 2: include directly (total 3 calls, not 4).
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    expect(fetchSpy.mock.calls[0]?.[1]).toMatchObject({ credentials: 'omit', redirect: 'manual' });
+    expect(fetchSpy.mock.calls[1]?.[1]).toMatchObject({
+      credentials: 'include',
+      redirect: 'manual',
+    });
+    expect(fetchSpy.mock.calls[2]?.[1]).toMatchObject({
+      credentials: 'include',
+      redirect: 'manual',
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it('trips cooldown immediately on HTTP 429 without retrying include or fetching remaining videos', async () => {
+    const fetchSpy = vi.fn().mockResolvedValue({ ok: false, status: 429 });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const tabs = [
+      makeTab(1, 'https://www.youtube.com/watch?v=RateLim0001'),
+      makeTab(2, 'https://www.youtube.com/watch?v=RateLim0002'),
+    ];
+    await resolveYouTubeDurations(tabs, {
+      now: NOW,
+      paceMs: 0,
+      permissionApi: grantedPermApi,
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(await ytBlockedUntilItem.getValue()).toBe(NOW + YT_BLOCKED_COOLDOWN_MS);
+    vi.unstubAllGlobals();
+  });
+
+  it('caps bulk background duration backfills, spaces follow-up sweeps, and skips transient failed IDs in memory', async () => {
+    const fetchSpy = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes('DeadVid0001')) {
+        return { ok: false, status: 404 };
+      }
+      return {
+        ok: true,
+        text: async () => '{"videoDetails":{"lengthSeconds":"125","isLiveContent":false}}',
+      };
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const tabs = [
+      makeTab(1, 'https://www.youtube.com/watch?v=DeadVid0001'),
+      makeTab(2, 'https://www.youtube.com/watch?v=GoodVid0001'),
+      makeTab(3, 'https://www.youtube.com/watch?v=GoodVid0002'),
+    ];
+
+    // Sweep 1: capped at 2 fetches (DeadVid0001 + GoodVid0001), leaving GoodVid0002 for later.
+    const first = await resolveYouTubeDurations(tabs, {
+      now: NOW,
+      background: true,
+      maxFetches: 2,
+      paceMs: 0,
+      permissionApi: grantedPermApi,
+    });
+    expect(first.get('GoodVid0001')).toBe(125);
+    expect(first.has('GoodVid0002')).toBe(false);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    // Transient 404 stays out of persistent local:ytDurations cache.
+    expect((await readYouTubeDurations()).DeadVid0001).toBeUndefined();
+
+    // Immediate follow-up tab-update sweep within YT_BG_BATCH_COOLDOWN_MS makes ZERO network calls.
+    fetchSpy.mockClear();
+    const immediate = await resolveYouTubeDurations(tabs, {
+      now: NOW + 5_000,
+      background: true,
+      maxFetches: 2,
+      paceMs: 0,
+      permissionApi: grantedPermApi,
+    });
+    expect(immediate.get('GoodVid0001')).toBe(125);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // After bulk spacing expires, GoodVid0002 is fetched while DeadVid0001 stays in its 10-min negative cache.
+    const later = await resolveYouTubeDurations(tabs, {
+      now: NOW + YT_BG_BATCH_COOLDOWN_MS + 1,
+      background: true,
+      maxFetches: 2,
+      paceMs: 0,
+      permissionApi: grantedPermApi,
+    });
+    expect(later.get('GoodVid0002')).toBe(125);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0]?.[0]).toContain('GoodVid0002');
+    vi.unstubAllGlobals();
+  });
+
+  it('resolveLikedYouTubePlaylist makes at most 1 playlist request even with many unliked tabs, and handles Tier 1/2 blocks safely', async () => {
+    const fetchSpy = vi.fn().mockResolvedValue({
+      ok: true,
+      text: async () =>
+        '{"LOGGED_IN":true,"playlistVideoListRenderer":{"contents":[{"playlistVideoRenderer":{"videoId":"LikedOne001"}}]}}',
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const tabs = [
+      makeTab(1, 'https://www.youtube.com/watch?v=LikedOne001'),
+      makeTab(2, 'https://www.youtube.com/watch?v=Unliked0001'),
+      makeTab(3, 'https://www.youtube.com/watch?v=Unliked0002'),
+      makeTab(4, 'https://www.youtube.com/watch?v=Unliked0003'),
+    ];
+
+    // Background Tier-1-only playlist check makes 1 request total.
+    const bgIds = await resolveLikedYouTubePlaylist(tabs, {
+      now: NOW,
+      permissionApi: grantedPermApi,
+    });
+    expect([...bgIds]).toEqual(['LikedOne001']);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe('https://www.youtube.com/playlist?list=LL');
+    expect(fetchSpy.mock.calls[0]?.[1]).toMatchObject({
+      credentials: 'include',
+      redirect: 'manual',
+    });
+
+    // Manual 2-tier check skips Tier 2 /watch fetches completely when LL playlist has no continuation token.
+    fetchSpy.mockClear();
+    const singlePage = await resolveLikedYouTubeVideos(tabs.slice(1), {
+      now: NOW,
+      paceMs: 0,
+      permissionApi: grantedPermApi,
+    });
+    expect(singlePage).toEqual({ status: 'ok', likedVideoIds: new Set(), checkedCount: 3 });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // When Tier 1 finds 1 like and has a continuation token, a Tier 2 opaqueredirect aborts remaining tabs
+    // immediately, sets cooldown, and STILL preserves the Tier 1 liked match.
+    fetchSpy.mockReset();
+    fetchSpy
+      .mockResolvedValueOnce({
+        ok: true,
+        text: async () =>
+          '{"LOGGED_IN":true,"playlistVideoListRenderer":{"contents":[{"playlistVideoRenderer":{"videoId":"LikedOne001"}},{"continuationItemRenderer":{}}]}}',
+      })
+      .mockResolvedValueOnce({ ok: false, type: 'opaqueredirect', status: 0 });
+    const partial = await resolveLikedYouTubeVideos(tabs, {
+      now: NOW,
+      respectCooldown: false,
+      paceMs: 0,
+      permissionApi: grantedPermApi,
+    });
+    expect(partial.status).toBe('ok');
+    expect([...partial.likedVideoIds]).toEqual(['LikedOne001']);
+    // 1 playlist fetch + 1 blocked /watch fetch; remaining 2 unliked tabs were NOT fetched.
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(await ytBlockedUntilItem.getValue()).toBe(NOW + YT_BLOCKED_COOLDOWN_MS);
+
+    // When Tier 1 itself hits opaqueredirect, ZERO Tier 2 /watch fetches run.
+    fetchSpy.mockReset();
+    fetchSpy.mockResolvedValue({ ok: false, type: 'opaqueredirect', status: 0 });
+    const tier1Blocked = await resolveLikedYouTubeVideos(tabs, {
+      now: NOW + 1000,
+      respectCooldown: false,
+      paceMs: 0,
+      permissionApi: grantedPermApi,
+    });
+    expect(tier1Blocked).toEqual({
+      status: 'unavailable',
+      likedVideoIds: new Set(),
+      checkedCount: 0,
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
     vi.unstubAllGlobals();
   });
 });

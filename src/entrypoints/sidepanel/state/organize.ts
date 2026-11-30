@@ -815,9 +815,10 @@ export async function organizeWindowsWithAi(
       let youTubeSort: YouTubeSortOptions | undefined;
       const currentSettings = panelData.value?.settings;
       if (currentSettings?.sortYouTubeByDuration === true) {
-        const durations = await resolveYouTubeDurations(panelData.value?.tabs ?? []).catch(
-          () => new Map<string, number | null>(),
-        );
+        const durations = await resolveYouTubeDurations(panelData.value?.tabs ?? [], {
+          allowNetwork: request.automatic !== true,
+          maxFetches: 12,
+        }).catch(() => new Map<string, number | null>());
         if (durations.size > 0) {
           youTubeSort = { durations, order: currentSettings.youTubeDurationOrder };
         }
@@ -1228,6 +1229,7 @@ export async function sortCurrentWindowYouTube(
     }
     const durations = await resolve(windowTabs, {
       signal: controller.signal,
+      respectCooldown: false,
       onProgress: (done, total) => {
         if (youTubeSortController === controller) {
           youTubeSortProgress.value = { done, total };

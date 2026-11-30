@@ -86,6 +86,7 @@ export async function closeLikedYouTubeNow(deps: CloseLikedYouTubeDeps = {}): Pr
     const resolveLiked = deps.resolveLiked ?? resolveLikedYouTubeVideos;
     const result = await resolveLiked(candidates, {
       signal: controller.signal,
+      respectCooldown: false,
       onProgress: (done, total) => {
         if (activeController === controller) {
           likedYouTubeProgress.value = { done, total };

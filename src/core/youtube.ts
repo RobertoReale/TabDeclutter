@@ -74,6 +74,15 @@ export function parseYouTubeLikedPlaylistHtml(html: string): {
 }
 
 /**
+ * Returns `false` when desktop `playlist?list=LL` HTML clearly holds the entire Liked Videos
+ * list (no continuation item), so Tier 2 per-video `/watch` checks can be skipped completely.
+ */
+export function hasYouTubeLikedPlaylistMore(html: string): boolean {
+  if (/"continuationItemRenderer"\s*:/.test(html)) return true;
+  return !/"playlistVideoListRenderer"\s*:/.test(html);
+}
+
+/**
  * Decodes the URL-encoded Base64 `likeStatusEntity.key` (protobuf field 2 = `\x12\x0b<11-char-id>`)
  * so `parseYouTubeLikeStatusHtml` can verify that a `likeStatusEntity` belongs to the target video
  * and never to an unrelated comment or recommendation.

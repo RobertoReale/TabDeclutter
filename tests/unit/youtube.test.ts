@@ -8,6 +8,7 @@ import {
   eligibleLikedYouTubeTabs,
   extractYouTubeVideoId,
   formatVideoDuration,
+  hasYouTubeLikedPlaylistMore,
   isYouTubeDurationFresh,
   parseIsoDurationSeconds,
   parseYouTubeDurationHtml,
@@ -425,6 +426,17 @@ describe('YouTube liked-video HTML parsing and tab selection', () => {
     );
     expect(unknownLogin.loggedIn).toBeNull();
     expect([...unknownLogin.likedIds]).toEqual(['ZyXwVu98765']);
+
+    // Continuation detection skips Tier 2 /watch fetches when the entire LL playlist fits on page 1.
+    expect(hasYouTubeLikedPlaylistMore('{"playlistVideoListRenderer":{"contents":[]}}')).toBe(
+      false,
+    );
+    expect(
+      hasYouTubeLikedPlaylistMore(
+        '{"playlistVideoListRenderer":{"contents":[{"continuationItemRenderer":{}}]}}',
+      ),
+    ).toBe(true);
+    expect(hasYouTubeLikedPlaylistMore('<html><body>partial</body></html>')).toBe(true);
   });
 
   it('decodes URL-encoded Base64 likeStatusEntity keys and rejects malformed keys', () => {

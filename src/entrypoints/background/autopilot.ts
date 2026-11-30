@@ -68,7 +68,7 @@ import {
   type YouTubeSortOptions,
 } from '@/platform/windows';
 import {
-  resolveLikedYouTubeVideos,
+  resolveLikedYouTubePlaylist,
   resolveYouTubeDurations,
   withAbortTimeout,
 } from '@/platform/youtube';
@@ -153,9 +153,11 @@ const runOrganize = async (
   let youTubeSort: YouTubeSortOptions | undefined;
   if (s.sortYouTubeByDuration) {
     const open = knownTabs ?? (await queryTabs().catch(() => []));
-    const durations = await resolveYouTubeDurations(open, { now: at }).catch(
-      () => new Map<string, number | null>(),
-    );
+    const durations = await resolveYouTubeDurations(open, {
+      now: at,
+      background: true,
+      maxFetches: 8,
+    }).catch(() => new Map<string, number | null>());
     if (durations.size > 0) youTubeSort = { durations, order: s.youTubeDurationOrder };
   }
   return organizeWindows({
@@ -404,12 +406,12 @@ export function registerAutopilot(options: AutopilotOptions = {}): Autopilot {
           });
           if (candidates.length > 0) {
             await ytLikedCheckedAtItem.setValue(at).catch(ignore);
-            const liked = await resolveLikedYouTubeVideos(candidates).catch(() => null);
+            const likedIds = await resolveLikedYouTubePlaylist(candidates, { now: at }).catch(
+              () => new Set<string>(),
+            );
             const likedTabs =
-              liked?.status === 'ok' && liked.likedVideoIds.size > 0
-                ? candidates.filter((tab) =>
-                    liked.likedVideoIds.has(extractYouTubeVideoId(tabUrl(tab))!),
-                  )
+              likedIds.size > 0
+                ? candidates.filter((tab) => likedIds.has(extractYouTubeVideoId(tabUrl(tab))!))
                 : [];
             if (likedTabs.length > 0) {
               closedTabs += (await closeTabs(likedTabs, at, { reason: 'manual', capabilities }))

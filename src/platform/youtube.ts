@@ -1,20 +1,22 @@
 /**
- * Optional YouTube duration lookup, behind `optional_host_permissions: ['https://www.youtube.com/*']`.
+ * Optional YouTube metadata lookups, behind `optional_host_permissions: ['https://www.youtube.com/*']`.
  *
- * Mirrors `platform/bookmarks.ts`: the permission is never requested until the user enables
- * YouTube duration sorting in Settings, is requested synchronously inside the click handler so
- * both Chrome and Firefox honour the user gesture, and is revoked when turned off.
+ * Mirrors `platform/bookmarks.ts`: the permission is never requested until the user enables an
+ * optional YouTube feature in Settings, is requested synchronously inside the click handler so
+ * both Chrome and Firefox honour the user gesture, and is revoked once both features are off.
  *
- * Durations are read directly from `https://www.youtube.com/watch?v=<id>` without opening,
- * activating, or waking suspended/discarded tabs (neither native Chrome/Firefox discard nor
- * URL-rewriting tab suspenders), streamed with early cancellation once metadata is found, and
- * cached in `local:ytDurations` so each video is fetched at most once.
+ * Every fetch uses `redirect: 'manual'` so cross-origin redirects (Google's `/sorry/index`
+ * anti-bot wall, EU `consent.youtube.com`, or `accounts.google.com`) are NEVER followed —
+ * eliminating CORS policy violations in `chrome://extensions` — and any rate-limit or redirect
+ * block immediately trips a shared `storage.session` cooldown circuit breaker.
  */
 
 import { tabUrl } from '@/core/duplicates';
+import { MINUTE } from '@/core/time';
 import type { TabInfo, YouTubeDurationCache, YouTubeDurationEntry } from '@/core/types';
 import {
   extractYouTubeVideoId,
+  hasYouTubeLikedPlaylistMore,
   isYouTubeDurationFresh,
   parseYouTubeDurationHtml,
   parseYouTubeLikedPlaylistHtml,
@@ -22,10 +24,16 @@ import {
   type ParsedYouTubeDuration,
   type ParsedYouTubeLikeStatus,
 } from '@/core/youtube';
-import { mergeYouTubeDurations, readYouTubeDurations } from './storage';
+import {
+  mergeYouTubeDurations,
+  readYouTubeDurations,
+  withYouTubeLock,
+  ytBlockedUntilItem,
+} from './storage';
 
 const YT_BASE = 'https://www.youtube.com';
 const LOGGED_OUT_RE = /"LOGGED_IN"\s*:\s*false\b/;
+const CONSENT_HTML_RE = /consent\.youtube\.com/i;
 
 /** The single optional host pattern declared in both manifests. */
 export const YOUTUBE_ORIGIN = `${YT_BASE}/*`;
@@ -36,44 +44,57 @@ export interface OriginPermissionRequest {
 
 const YOUTUBE_PERMISSION: OriginPermissionRequest = { origins: [YOUTUBE_ORIGIN] };
 
-/** Bound concurrent fetches to stay polite to YouTube while resolving a 30-tab window quickly. */
-const FETCH_CONCURRENCY = 4;
+/** Polite delay between consecutive real network fetches to avoid triggering Google anti-bot limits. */
+const FETCH_PACE_MS = 350;
+/** Shared session cooldown after YouTube returns a rate-limit (429/403) or redirect block (`/sorry/index`). */
+export const YT_BLOCKED_COOLDOWN_MS = 30 * MINUTE;
+/** Spacing between bulk background duration backfill batches when many videos remain uncached. */
+export const YT_BG_BATCH_COOLDOWN_MS = 2 * MINUTE;
+/** In-memory negative cache TTL for single failed/unknown video lookups (never persisted to `local:ytDurations`). */
+const YT_FAILED_TTL_MS = 10 * MINUTE;
+/** Flush duration cache updates incrementally so partial progress survives cancellation or worker suspension. */
+const CACHE_FLUSH_INTERVAL = 5;
 /** Per-video network timeout so a stalled request never hangs sorting. */
 const FETCH_TIMEOUT_MS = 10_000;
-/**
- * Upper bound on streamed watch HTML. Real desktop YouTube watch pages place `videoDetails`
- * around 850 KB–1.2 MB inside a 1.4–1.8 MB document, so stopping after `videoDetails` saves
- * the trailing `ytInitialData` while 3 MB prevents ever truncating before player metadata.
- */
 const MAX_HTML_BYTES = 3 * 1024 * 1024;
-/** Max characters after `lengthSeconds` to wait for `isLiveContent` / `isLive` inside `videoDetails`. */
 const VIDEO_DETAILS_TAIL_CHARS = 12_288;
 
+const REDIRECT = 1 as const;
+const BLOCKED = 2 as const;
+type HtmlResult = string | typeof REDIRECT | typeof BLOCKED | null;
+
+const noop = (): void => undefined;
+const readBlockedUntil = (): Promise<number> => ytBlockedUntilItem.getValue().catch(() => 0);
+const setBlockedUntil = (until: number): Promise<void> =>
+  ytBlockedUntilItem.setValue(until).catch(noop);
+const readCachedDurations = (): Promise<YouTubeDurationCache> =>
+  readYouTubeDurations().catch((): YouTubeDurationCache => ({}));
+
+function unrefTimer(fn: () => void, ms: number): ReturnType<typeof setTimeout> {
+  const timer = setTimeout(fn, ms);
+  (timer as unknown as { unref?: () => void }).unref?.();
+  return timer;
+}
+
 function uniqueVideoIds(tabs: readonly TabInfo[]): string[] {
-  const ids: string[] = [];
   const seen = new Set<string>();
   for (const tab of tabs) {
     const id = extractYouTubeVideoId(tabUrl(tab));
-    if (id !== null && !seen.has(id)) {
-      seen.add(id);
-      ids.push(id);
-    }
+    if (id !== null) seen.add(id);
   }
-  return ids;
+  return [...seen];
 }
 
-async function runPool(
-  items: readonly string[],
-  signal: AbortSignal | undefined,
-  task: (id: string) => Promise<void>,
-): Promise<void> {
-  let cursor = 0;
-  const worker = async (): Promise<void> => {
-    while (cursor < items.length && !signal?.aborted) {
-      await task(items[cursor++]!);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(FETCH_CONCURRENCY, items.length) }, worker));
+function waitPace(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const done = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = unrefTimer(done, ms);
+    signal?.addEventListener('abort', done, { once: true });
+  });
 }
 
 export interface YouTubePermissionApi {
@@ -143,10 +164,9 @@ export function withAbortTimeout<T>(
   action: (signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
   return withLinkedAbort(outer, async (controller) => {
-    const timer = setTimeout(() => {
+    const timer = unrefTimer(() => {
       controller.abort(new DOMException('', 'TimeoutError'));
     }, timeoutMs);
-    (timer as unknown as { unref?: () => void }).unref?.();
     try {
       return await action(controller.signal);
     } finally {
@@ -156,8 +176,9 @@ export function withAbortTimeout<T>(
 }
 
 /**
- * Fetches `url` with a bounded timeout and streams UTF-8 chunks, stopping early as soon as
- * `shouldStop(html, recent, scanFrom)` returns `true` or `MAX_HTML_BYTES` is reached.
+ * Fetches `url` with `redirect: 'manual'` and a bounded timeout, streaming UTF-8 chunks and
+ * stopping early once `shouldStop` returns `true` or `MAX_HTML_BYTES` is reached. Never follows
+ * cross-origin redirects (`/sorry/index`, `consent.youtube.com`, `accounts.google.com`).
  */
 async function fetchYouTubeHtml(
   url: string,
@@ -165,11 +186,18 @@ async function fetchYouTubeHtml(
   signal: AbortSignal | undefined,
   shouldStop: (html: string, recent: string, scanFrom: number) => boolean,
   fetchFn: typeof fetch = fetch,
-): Promise<string | null> {
+): Promise<HtmlResult> {
   if (signal?.aborted) return null;
   try {
     return await withAbortTimeout(FETCH_TIMEOUT_MS, signal, async (fetchSignal) => {
-      const response = await fetchFn(url, { credentials, signal: fetchSignal });
+      const response = await fetchFn(url, {
+        credentials,
+        redirect: 'manual',
+        signal: fetchSignal,
+      });
+      const { status, type } = response;
+      if (type === 'opaqueredirect' || (status >= 300 && status < 400)) return REDIRECT;
+      if (status === 429 || status === 403) return BLOCKED;
       if (!response.ok) return null;
       const reader = response.body?.getReader();
       if (reader === undefined) return await response.text();
@@ -185,7 +213,7 @@ async function fetchYouTubeHtml(
           html += decoder.decode(value, { stream: true });
           const scanFrom = Math.max(0, prevLen - 64);
           if (shouldStop(html, html.slice(scanFrom), scanFrom) || bytes >= MAX_HTML_BYTES) {
-            void reader.cancel().catch(() => undefined);
+            void reader.cancel().catch(noop);
             break;
           }
         }
@@ -200,31 +228,25 @@ async function fetchYouTubeHtml(
   }
 }
 
-/**
- * Fetches duration metadata for a single YouTube video id.
- *
- * Uses an anonymous fetch (`credentials: 'omit'`) first so no Google/YouTube account cookies
- * are sent for public videos, and retries once with `credentials: 'include'` only if the
- * anonymous response could not yield a duration (e.g. EU consent screen or signed-in/age-gated
- * videos). Returns `null` on transport/HTTP errors so transient offline failures are NOT cached.
- */
-export async function fetchYouTubeVideoDuration(
+const failedUntil = new Map<string, number>();
+let anonymousNeedsSession = false;
+let bgBatchUntil = 0;
+
+async function fetchDurationOutcome(
   videoId: string,
   signal?: AbortSignal,
   fetchFn: typeof fetch = fetch,
-): Promise<ParsedYouTubeDuration | null> {
-  const attemptFetch = async (
-    credentials: RequestCredentials,
-  ): Promise<ParsedYouTubeDuration | null> => {
+): Promise<ParsedYouTubeDuration | typeof BLOCKED | null> {
+  const attempt = (credentials: RequestCredentials): Promise<HtmlResult> => {
     let lenAt = -1;
-    const html = await fetchYouTubeHtml(
+    return fetchYouTubeHtml(
       `${YT_BASE}/watch?v=${videoId}`,
       credentials,
       signal,
       (full, recent, scanFrom) => {
         if (lenAt === -1) {
-          const lenMatch = /"lengthSeconds"\s*:\s*"\d+"/.exec(recent);
-          if (lenMatch !== null) lenAt = scanFrom + lenMatch.index;
+          const m = /"lengthSeconds"\s*:\s*"\d+"/.exec(recent);
+          if (m !== null) lenAt = scanFrom + m.index;
         }
         return (
           /"isLive"\s*:\s*true\b|"isLiveNow"\s*:\s*true\b/.test(recent) ||
@@ -235,38 +257,53 @@ export async function fetchYouTubeVideoDuration(
       },
       fetchFn,
     );
-    return html === null ? null : parseYouTubeDurationHtml(html);
   };
 
-  const anonymous = await attemptFetch('omit');
-  if (anonymous === null || anonymous.kind !== 'unknown' || signal?.aborted) return anonymous;
-  return attemptFetch('include');
+  let consent = false;
+  if (!anonymousNeedsSession) {
+    const anon = await attempt('omit');
+    if (anon === BLOCKED || anon === null) return anon;
+    if (typeof anon === 'string') {
+      const parsed = parseYouTubeDurationHtml(anon);
+      if (parsed.kind !== 'unknown') return parsed;
+      consent = CONSENT_HTML_RE.test(anon);
+    } else {
+      consent = true;
+    }
+    if (signal?.aborted) return null;
+  }
+
+  const authed = await attempt('include');
+  if (typeof authed !== 'string') return authed === null ? null : BLOCKED;
+  const parsed = parseYouTubeDurationHtml(authed);
+  if (consent && parsed.kind !== 'unknown') anonymousNeedsSession = true;
+  return parsed;
 }
 
-/** Deduplicates concurrent fetches for the same video id within one extension context. */
-const inFlight = new Map<string, Promise<ParsedYouTubeDuration | null>>();
-
-function fetchDeduped(
+/**
+ * Fetches duration metadata for a single YouTube video id: anonymous (`credentials: 'omit'`)
+ * first, retrying once with `credentials: 'include'` on consent redirects or unknown HTML.
+ */
+export async function fetchYouTubeVideoDuration(
   videoId: string,
-  signal: AbortSignal | undefined,
-  fetcher?: YouTubeFetcher,
+  signal?: AbortSignal,
+  fetchFn: typeof fetch = fetch,
 ): Promise<ParsedYouTubeDuration | null> {
-  const existing = inFlight.get(videoId);
-  if (existing !== undefined) return existing;
-  const run = (
-    fetcher !== undefined
-      ? fetcher(videoId, signal ?? new AbortController().signal)
-      : fetchYouTubeVideoDuration(videoId, signal)
-  ).finally(() => {
-    if (inFlight.get(videoId) === run) inFlight.delete(videoId);
-  });
-  inFlight.set(videoId, run);
-  return run;
+  const res = await fetchDurationOutcome(videoId, signal, fetchFn);
+  return res === BLOCKED ? null : res;
 }
 
 export interface ResolveYouTubeOptions {
   /** Whether to fetch uncached video ids from YouTube (false = cache-only, zero network). */
   readonly allowNetwork?: boolean;
+  /** Whether to honour `session:ytBlockedUntil` cooldown and transient failure skips (default `true`). */
+  readonly respectCooldown?: boolean;
+  /** When `true`, uses a non-blocking cross-context lock and spaces bulk background backfills. */
+  readonly background?: boolean;
+  /** Optional cap on network fetches performed in a single sweep (used by background Autopilot). */
+  readonly maxFetches?: number;
+  /** Optional override for inter-request pacing delay in ms. */
+  readonly paceMs?: number;
   readonly now?: number;
   readonly signal?: AbortSignal;
   readonly onProgress?: (done: number, total: number) => void;
@@ -276,57 +313,127 @@ export interface ResolveYouTubeOptions {
 
 /**
  * Resolves video durations (in seconds, or `null` for live/unavailable) for all YouTube video
- * tabs in `tabs`, hitting `local:ytDurations` first and fetching only missing/stale video ids
- * when `allowNetwork` is true and the optional `youtube.com` host permission is granted.
+ * tabs in `tabs`, hitting `local:ytDurations` first and politely fetching missing/stale video ids
+ * sequentially with pacing, cross-context locking, incremental cache saves, and a shared session
+ * circuit breaker on rate-limits/redirects.
  */
 export async function resolveYouTubeDurations(
   tabs: readonly TabInfo[],
   options: ResolveYouTubeOptions = {},
 ): Promise<Map<string, number | null>> {
-  const now = options.now ?? Date.now();
+  const { now = Date.now(), signal, onProgress, fetcher, maxFetches } = options;
+  const bg = options.background === true;
   const videoIds = uniqueVideoIds(tabs);
   const resolved = new Map<string, number | null>();
   if (videoIds.length === 0) return resolved;
 
-  const cached: YouTubeDurationCache = await readYouTubeDurations().catch(
-    (): YouTubeDurationCache => ({}),
-  );
-  const missing: string[] = [];
-  for (const id of videoIds) {
-    const entry = cached[id];
-    if (isYouTubeDurationFresh(entry, now)) resolved.set(id, entry!.seconds);
-    else missing.push(id);
-  }
+  const hydrate = (cached: YouTubeDurationCache): string[] => {
+    const missing: string[] = [];
+    for (const id of videoIds) {
+      const entry = cached[id];
+      if (isYouTubeDurationFresh(entry, now)) resolved.set(id, entry!.seconds);
+      else missing.push(id);
+    }
+    return missing;
+  };
 
-  if (missing.length === 0 || options.allowNetwork === false) return resolved;
-  if (options.fetcher === undefined && !(await hasYouTubePermission(options.permissionApi))) {
+  const initialMissing = hydrate(await readCachedDurations());
+  if (initialMissing.length === 0 || options.allowNetwork === false || signal?.aborted) {
     return resolved;
   }
 
-  let done = videoIds.length - missing.length;
-  const total = videoIds.length;
-  options.onProgress?.(done, total);
-
-  const updates: Record<string, YouTubeDurationEntry> = {};
-  await runPool(missing, options.signal, async (id) => {
-    const parsed = await fetchDeduped(id, options.signal, options.fetcher);
-    options.onProgress?.(++done, total);
-    if (parsed === null || parsed.kind === 'unknown') return;
-    const seconds = parsed.kind === 'duration' ? parsed.seconds : null;
-    resolved.set(id, seconds);
-    updates[id] = { seconds, fetchedAt: now };
-  });
-
-  if (Object.keys(updates).length > 0) {
-    await mergeYouTubeDurations(updates, now).catch(() => undefined);
+  const real = fetcher === undefined;
+  const respectCooldown = options.respectCooldown !== false;
+  if (
+    real &&
+    (!(await hasYouTubePermission(options.permissionApi)) ||
+      (respectCooldown && bg && bgBatchUntil > now))
+  ) {
+    return resolved;
   }
+
+  const runFetch = async (): Promise<void> => {
+    if (signal?.aborted) return;
+    let blockedUntil = real ? await readBlockedUntil() : 0;
+    if (real && respectCooldown && blockedUntil > now) return;
+    const missing = real ? hydrate(await readCachedDurations()) : initialMissing;
+    const candidates = respectCooldown
+      ? missing.filter((id) => (failedUntil.get(id) ?? 0) <= now)
+      : missing;
+    if (candidates.length === 0) return;
+
+    const batch = maxFetches !== undefined ? candidates.slice(0, maxFetches) : candidates;
+    const paceMs = options.paceMs ?? (real ? FETCH_PACE_MS : 0);
+    let done = videoIds.length - missing.length;
+    onProgress?.(done, videoIds.length);
+
+    let pending: Record<string, YouTubeDurationEntry> = {};
+    let pendingCount = 0;
+    let blocked = false;
+    const flush = async (): Promise<void> => {
+      if (pendingCount === 0) return;
+      await mergeYouTubeDurations(pending, now).catch(noop);
+      pending = {};
+      pendingCount = 0;
+    };
+
+    try {
+      for (let i = 0; i < batch.length; i += 1) {
+        if (signal?.aborted) break;
+        if (i > 0 && paceMs > 0) {
+          await waitPace(paceMs, signal);
+          if (signal?.aborted) break;
+        }
+        const id = batch[i]!;
+        const res = real
+          ? await fetchDurationOutcome(id, signal)
+          : await fetcher(id, signal ?? new AbortController().signal);
+        onProgress?.(++done, videoIds.length);
+        if (res === BLOCKED) {
+          blocked = true;
+          await setBlockedUntil(now + YT_BLOCKED_COOLDOWN_MS);
+          break;
+        }
+        if (res === null || res.kind === 'unknown') {
+          if (!signal?.aborted) failedUntil.set(id, now + YT_FAILED_TTL_MS);
+          continue;
+        }
+        if (blockedUntil > now) {
+          blockedUntil = 0;
+          void setBlockedUntil(0);
+        }
+        failedUntil.delete(id);
+        const seconds = res.kind === 'duration' ? res.seconds : null;
+        resolved.set(id, seconds);
+        pending[id] = { seconds, fetchedAt: now };
+        if (++pendingCount >= CACHE_FLUSH_INTERVAL) await flush();
+      }
+    } finally {
+      await flush();
+    }
+
+    if (
+      !blocked &&
+      !signal?.aborted &&
+      bg &&
+      maxFetches !== undefined &&
+      candidates.length > maxFetches
+    ) {
+      bgBatchUntil = now + YT_BG_BATCH_COOLDOWN_MS;
+    }
+  };
+
+  if (real) await withYouTubeLock(bg, runFetch);
+  else await runFetch();
 
   return resolved;
 }
 
-/** Clears in-flight dedupe state (used by tests). */
+/** Clears transient negative cache, EU consent state, and batch cooldown (used by tests). */
 export function resetYouTubeFetcher(): void {
-  inFlight.clear();
+  failedUntil.clear();
+  anonymousNeedsSession = false;
+  bgBatchUntil = 0;
 }
 
 export type YouTubeLikedPlaylistFetcher = (
@@ -338,6 +445,20 @@ export type YouTubeLikeStatusFetcher = (
   signal: AbortSignal,
 ) => Promise<ParsedYouTubeLikeStatus | null>;
 
+async function fetchLikedPlaylistHtml(
+  signal?: AbortSignal,
+  fetchFn: typeof fetch = fetch,
+): Promise<string | typeof BLOCKED | null> {
+  const res = await fetchYouTubeHtml(
+    `${YT_BASE}/playlist?list=LL`,
+    'include',
+    signal,
+    (_full, recent) => LOGGED_OUT_RE.test(recent),
+    fetchFn,
+  );
+  return res === REDIRECT ? BLOCKED : res;
+}
+
 /**
  * Tier 1 fast-path: fetches `https://www.youtube.com/playlist?list=LL` with the browser's
  * YouTube session cookies, stopping early at ~63 KB if `"LOGGED_IN":false` appears.
@@ -346,14 +467,27 @@ export async function fetchYouTubeLikedPlaylist(
   signal?: AbortSignal,
   fetchFn: typeof fetch = fetch,
 ): Promise<{ readonly loggedIn: boolean | null; readonly likedIds: ReadonlySet<string> } | null> {
-  const html = await fetchYouTubeHtml(
-    `${YT_BASE}/playlist?list=LL`,
+  const res = await fetchLikedPlaylistHtml(signal, fetchFn);
+  return typeof res === 'string' ? parseYouTubeLikedPlaylistHtml(res) : null;
+}
+
+async function fetchLikeStatusHtml(
+  videoId: string,
+  signal?: AbortSignal,
+  fetchFn: typeof fetch = fetch,
+): Promise<string | typeof BLOCKED | null> {
+  const res = await fetchYouTubeHtml(
+    `${YT_BASE}/watch?v=${videoId}`,
     'include',
     signal,
-    (_full, recent) => LOGGED_OUT_RE.test(recent),
+    (_full, recent) =>
+      LOGGED_OUT_RE.test(recent) ||
+      /"likeStatusEntity"\s*:\s*\{[^}]*"likeStatus"\s*:\s*"(?:LIKE|INDIFFERENT|DISLIKE)"/.test(
+        recent,
+      ),
     fetchFn,
   );
-  return html === null ? null : parseYouTubeLikedPlaylistHtml(html);
+  return res === REDIRECT ? BLOCKED : res;
 }
 
 /**
@@ -365,21 +499,14 @@ export async function fetchYouTubeVideoLikeStatus(
   signal?: AbortSignal,
   fetchFn: typeof fetch = fetch,
 ): Promise<ParsedYouTubeLikeStatus | null> {
-  const html = await fetchYouTubeHtml(
-    `${YT_BASE}/watch?v=${videoId}`,
-    'include',
-    signal,
-    (_full, recent) =>
-      LOGGED_OUT_RE.test(recent) ||
-      /"likeStatusEntity"\s*:\s*\{[^}]*"likeStatus"\s*:\s*"(?:LIKE|INDIFFERENT|DISLIKE)"/.test(
-        recent,
-      ),
-    fetchFn,
-  );
-  return html === null ? null : parseYouTubeLikeStatusHtml(html, videoId);
+  const res = await fetchLikeStatusHtml(videoId, signal, fetchFn);
+  return typeof res === 'string' ? parseYouTubeLikeStatusHtml(res, videoId) : null;
 }
 
 export interface ResolveLikedYouTubeOptions {
+  readonly now?: number;
+  readonly respectCooldown?: boolean;
+  readonly paceMs?: number;
   readonly signal?: AbortSignal;
   readonly onProgress?: (done: number, total: number) => void;
   readonly permissionApi?: YouTubePermissionApi;
@@ -400,74 +527,162 @@ const emptyLiked = (status: ResolveLikedYouTubeResult['status']): ResolveLikedYo
 });
 
 /**
+ * Lightweight Tier-1-only liked-video check for background Autopilot: makes at most ONE request
+ * (`https://www.youtube.com/playlist?list=LL`, covering the ~100 most recent likes) and returns
+ * the matching video IDs without ever scraping individual `/watch?v=<id>` pages in the background.
+ */
+export async function resolveLikedYouTubePlaylist(
+  tabs: readonly TabInfo[],
+  options: Pick<ResolveLikedYouTubeOptions, 'now' | 'signal' | 'permissionApi'> = {},
+): Promise<ReadonlySet<string>> {
+  const { now = Date.now(), signal, permissionApi } = options;
+  const videoIds = uniqueVideoIds(tabs);
+  const empty = new Set<string>();
+  if (videoIds.length === 0 || signal?.aborted || !(await hasYouTubePermission(permissionApi))) {
+    return empty;
+  }
+
+  const locked = await withYouTubeLock(true, async (): Promise<ReadonlySet<string>> => {
+    if ((await readBlockedUntil()) > now) return empty;
+    const res = await fetchLikedPlaylistHtml(signal);
+    if (res === BLOCKED) await setBlockedUntil(now + YT_BLOCKED_COOLDOWN_MS);
+    if (typeof res !== 'string') return empty;
+    const parsed = parseYouTubeLikedPlaylistHtml(res);
+    return parsed.loggedIn === false
+      ? empty
+      : new Set(videoIds.filter((id) => parsed.likedIds.has(id)));
+  });
+  return locked.acquired ? locked.value : empty;
+}
+
+/**
  * Resolves which YouTube video IDs among `tabs` (including suspended/discarded tabs without
  * waking them) are currently liked by the signed-in YouTube user:
  *
  * 1. Fetches the `LL` ("Liked videos") playlist in 1 request to catch the ~100 most recent likes
- *    and immediately detect signed-out browsers (`"LOGGED_IN":false`).
- * 2. Checks remaining video IDs via streaming `/watch?v=<id>` requests (`likeStatusEntity`) so
- *    older likes beyond the first 100 are detected accurately too.
+ *    and immediately detect signed-out browsers (`"LOGGED_IN":false`). Skips Tier 2 completely
+ *    when the user's entire liked playlist fits on page 1.
+ * 2. Checks remaining video IDs sequentially with polite pacing via streaming `/watch?v=<id>`
+ *    requests (`likeStatusEntity`), tripping the shared session cooldown immediately on any
+ *    redirect/rate-limit block while preserving likes already found.
  */
 export async function resolveLikedYouTubeVideos(
   tabs: readonly TabInfo[],
   options: ResolveLikedYouTubeOptions = {},
 ): Promise<ResolveLikedYouTubeResult> {
+  const now = options.now ?? Date.now();
   const videoIds = uniqueVideoIds(tabs);
   if (videoIds.length === 0) return emptyLiked('ok');
-  if (
-    options.playlistFetcher === undefined &&
-    options.videoFetcher === undefined &&
-    !(await hasYouTubePermission(options.permissionApi))
-  ) {
+  const real = options.playlistFetcher === undefined && options.videoFetcher === undefined;
+  if (real && !(await hasYouTubePermission(options.permissionApi))) {
     return emptyLiked('no-permission');
   }
   if (options.signal?.aborted) return emptyLiked('unavailable');
 
-  const likedVideoIds = new Set<string>();
-  const total = videoIds.length;
-  let done = 0;
-  let checkedCount = 0;
-  let loggedOut = false;
+  let blockedUntil = real ? await readBlockedUntil() : 0;
+  if (real && options.respectCooldown !== false && blockedUntil > now) {
+    return emptyLiked('unavailable');
+  }
 
-  const aborted = await withLinkedAbort(options.signal, async (controller) => {
-    options.onProgress?.(0, total);
-    const playlist = await (options.playlistFetcher ?? ((s) => fetchYouTubeLikedPlaylist(s)))(
-      controller.signal,
-    );
-    if (controller.signal.aborted) return 'aborted' as const;
-    if (playlist !== null) {
-      if (playlist.loggedIn === false) return 'logged-out' as const;
-      for (const id of videoIds) {
-        if (playlist.likedIds.has(id)) {
-          likedVideoIds.add(id);
+  const run = async (): Promise<ResolveLikedYouTubeResult> => {
+    const likedVideoIds = new Set<string>();
+    const total = videoIds.length;
+    let done = 0;
+    let checkedCount = 0;
+    let loggedOut = false;
+    let blocked = false;
+
+    const status = await withLinkedAbort(options.signal, async (controller) => {
+      options.onProgress?.(0, total);
+      const rawTier1 =
+        options.playlistFetcher !== undefined
+          ? await options.playlistFetcher(controller.signal)
+          : await fetchLikedPlaylistHtml(controller.signal);
+      if (controller.signal.aborted) return 'aborted' as const;
+      if (rawTier1 === BLOCKED) {
+        blocked = true;
+        await setBlockedUntil(now + YT_BLOCKED_COOLDOWN_MS);
+        return null;
+      }
+      if (rawTier1 !== null) {
+        const playlist =
+          typeof rawTier1 === 'string' ? parseYouTubeLikedPlaylistHtml(rawTier1) : rawTier1;
+        if (playlist.loggedIn === false) return 'logged-out' as const;
+        if (blockedUntil > now) {
+          blockedUntil = 0;
+          void setBlockedUntil(0);
+        }
+        for (const id of videoIds) {
+          if (playlist.likedIds.has(id)) {
+            likedVideoIds.add(id);
+            checkedCount += 1;
+            done += 1;
+          }
+        }
+        const completeSinglePage =
+          typeof rawTier1 === 'string' &&
+          playlist.loggedIn === true &&
+          playlist.likedIds.size < 100 &&
+          !hasYouTubeLikedPlaylistMore(rawTier1);
+        if (completeSinglePage) {
+          checkedCount = total;
+          options.onProgress?.(total, total);
+          return null;
+        }
+        options.onProgress?.(done, total);
+      }
+
+      const remaining = videoIds.filter((id) => !likedVideoIds.has(id));
+      const paceMs = options.paceMs ?? (options.videoFetcher === undefined ? FETCH_PACE_MS : 0);
+      for (let i = 0; i < remaining.length; i += 1) {
+        if (controller.signal.aborted) return 'aborted' as const;
+        if (i > 0 && paceMs > 0) {
+          await waitPace(paceMs, controller.signal);
+          if (controller.signal.aborted) return 'aborted' as const;
+        }
+        const id = remaining[i]!;
+        const raw =
+          options.videoFetcher !== undefined
+            ? await options.videoFetcher(id, controller.signal)
+            : await fetchLikeStatusHtml(id, controller.signal);
+        options.onProgress?.(++done, total);
+        if (raw === BLOCKED) {
+          blocked = true;
+          await setBlockedUntil(now + YT_BLOCKED_COOLDOWN_MS);
+          break;
+        }
+        if (raw === null) continue;
+        if (blockedUntil > now) {
+          blockedUntil = 0;
+          void setBlockedUntil(0);
+        }
+        const parsed = typeof raw === 'string' ? parseYouTubeLikeStatusHtml(raw, id) : raw;
+        if (parsed.kind === 'logged-out') {
+          loggedOut = true;
+          break;
+        }
+        if (parsed.kind !== 'unknown') {
+          if (parsed.kind === 'liked') likedVideoIds.add(id);
           checkedCount += 1;
-          done += 1;
         }
       }
-      options.onProgress?.(done, total);
-    }
+      return null;
+    });
 
-    const remaining = videoIds.filter((id) => !likedVideoIds.has(id));
-    if (remaining.length > 0) {
-      const fetchOne = options.videoFetcher ?? ((id, s) => fetchYouTubeVideoLikeStatus(id, s));
-      await runPool(remaining, controller.signal, async (id) => {
-        const status = await fetchOne(id, controller.signal);
-        options.onProgress?.(++done, total);
-        if (status === null) return;
-        if (status.kind === 'logged-out') {
-          loggedOut = true;
-          controller.abort();
-        } else if (status.kind !== 'unknown') {
-          if (status.kind === 'liked') likedVideoIds.add(id);
-          checkedCount += 1;
-        }
-      });
+    if (status === 'aborted' || options.signal?.aborted) {
+      return { status: 'unavailable', likedVideoIds, checkedCount };
     }
-    return null;
-  });
+    if (status === 'logged-out' || loggedOut) return emptyLiked('logged-out');
+    if (blocked) {
+      return likedVideoIds.size > 0
+        ? { status: 'ok', likedVideoIds, checkedCount }
+        : { status: 'unavailable', likedVideoIds, checkedCount };
+    }
+    if (checkedCount === 0 && likedVideoIds.size === 0) return emptyLiked('unavailable');
+    return { status: 'ok', likedVideoIds, checkedCount };
+  };
 
-  if (aborted === 'aborted') return { status: 'unavailable', likedVideoIds, checkedCount };
-  if (aborted === 'logged-out' || loggedOut) return emptyLiked('logged-out');
-  if (checkedCount === 0 && likedVideoIds.size === 0) return emptyLiked('unavailable');
-  return { status: 'ok', likedVideoIds, checkedCount };
+  if (!real) return run();
+  const locked = await withYouTubeLock(false, run);
+  return locked.acquired ? locked.value : emptyLiked('unavailable');
 }
