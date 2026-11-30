@@ -40,7 +40,7 @@ test.beforeAll(async () => {
     if ((PAGES as readonly string[]).includes(path)) {
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       response.end(
-        `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${path.slice(1)}</title></head><body><p>${path}</p></body></html>`,
+        `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${path.slice(1)}</title></head><body><p>${path}</p><a id="bg-link" href="/two">Open in background</a></body></html>`,
       );
       return;
     }
@@ -203,5 +203,155 @@ test.describe('in English', () => {
     await expect(ytSortToggle).not.toBeChecked();
     await expect(ytLikedToggle).toBeVisible();
     await expect(ytLikedToggle).not.toBeChecked();
+  });
+
+  test('skip background-opened (Ctrl+click) option defaults to off, persists, and keeps Ctrl+clicked tabs in place', async ({
+    context,
+    panel,
+  }) => {
+    await openSettings(panel, 'en');
+
+    const skipToggle = panel.getByLabel(message('en', 'settingsSkipBackgroundOpened'));
+    await expect(skipToggle).toBeVisible();
+    await expect(skipToggle).not.toBeChecked();
+    await skipToggle.check();
+    await expect(skipToggle).toBeChecked();
+
+    // Navigate away and back: the setting persists in storage.
+    await panel.getByRole('button', { name: message('en', 'navDeclutter') }).click();
+    await openSettings(panel, 'en');
+    await expect(skipToggle).toBeChecked();
+
+    // Open a local page with a link and genuinely Ctrl+click (Meta+click on macOS) to open a
+    // background tab; verify the background worker records it in `session:bgOpenedTabs`.
+    const page = await context.newPage();
+    await page.goto(`${base}/one`);
+    const modifier = process.platform === 'darwin' ? 'Meta' : 'Control';
+    const [bgPage] = await Promise.all([
+      context.waitForEvent('page'),
+      page.locator('#bg-link').click({ modifiers: [modifier] }),
+    ]);
+    await bgPage.waitForLoadState('domcontentloaded');
+
+    await expect
+      .poll(async () =>
+        panel.evaluate(async () => {
+          const api = (
+            globalThis as unknown as {
+              chrome: {
+                tabs: { query(q: object): Promise<{ id?: number; url?: string }[]> };
+                storage: { session: { get(key: string): Promise<{ bgOpenedTabs?: number[] }> } };
+              };
+            }
+          ).chrome;
+          const tabs = await api.tabs.query({});
+          const bgTab = tabs.find((t) => t.url?.endsWith('/two'));
+          const { bgOpenedTabs } = await api.storage.session.get('bgOpenedTabs');
+          return bgTab?.id !== undefined && Array.isArray(bgOpenedTabs)
+            ? bgOpenedTabs.includes(bgTab.id)
+            : false;
+        }),
+      )
+      .toBe(true);
+  });
+
+  test('skip manually moved tabs option defaults to off, persists, records user moves, and ignores extension-guarded moves', async ({
+    context,
+    panel,
+  }) => {
+    await openSettings(panel, 'en');
+
+    const manualToggle = panel.getByLabel(message('en', 'settingsSkipManuallyMoved'));
+    await expect(manualToggle).toBeVisible();
+    await expect(manualToggle).not.toBeChecked();
+    await manualToggle.check();
+    await expect(manualToggle).toBeChecked();
+
+    await panel.getByRole('button', { name: message('en', 'navDeclutter') }).click();
+    await openSettings(panel, 'en');
+    await expect(manualToggle).toBeChecked();
+
+    // Open two local tabs so we can trigger real browser `tabs.onMoved` events in Chromium.
+    const tabOne = await context.newPage();
+    await tabOne.goto(`${base}/one`);
+    const tabTwo = await context.newPage();
+    await tabTwo.goto(`${base}/two`);
+
+    // Move `/two` outside `extMoveGuard` -> background worker must record it in `session:manualMovedTabs`.
+    const movedId = await panel.evaluate(async () => {
+      const api = (
+        globalThis as unknown as {
+          chrome: {
+            tabs: {
+              query(q: object): Promise<{ id?: number; url?: string }[]>;
+              move(id: number, props: { index: number }): Promise<unknown>;
+            };
+          };
+        }
+      ).chrome;
+      const target = (await api.tabs.query({})).find((t) => t.url?.endsWith('/two'));
+      if (target?.id === undefined) return -1;
+      await api.tabs.move(target.id, { index: 0 });
+      return target.id;
+    });
+    expect(movedId).toBeGreaterThan(0);
+
+    await expect
+      .poll(async () =>
+        panel.evaluate(async (id: number) => {
+          const api = (
+            globalThis as unknown as {
+              chrome: {
+                storage: {
+                  session: { get(key: string): Promise<{ manualMovedTabs?: number[] }> };
+                };
+              };
+            }
+          ).chrome;
+          const { manualMovedTabs } = await api.storage.session.get('manualMovedTabs');
+          return Array.isArray(manualMovedTabs) && manualMovedTabs.includes(id);
+        }, movedId),
+      )
+      .toBe(true);
+
+    // Move `/one` while `extMoveGuard` is active -> must NOT be recorded as a manual move.
+    const guardedId = await panel.evaluate(async () => {
+      const api = (
+        globalThis as unknown as {
+          chrome: {
+            tabs: {
+              query(q: object): Promise<{ id?: number; url?: string }[]>;
+              move(id: number, props: { index: number }): Promise<unknown>;
+            };
+            storage: {
+              session: { set(items: Record<string, unknown>): Promise<void> };
+            };
+          };
+        }
+      ).chrome;
+      const target = (await api.tabs.query({})).find((t) => t.url?.endsWith('/one'));
+      if (target?.id === undefined) return -1;
+      await api.storage.session.set({
+        extMoveGuard: { e2e: Date.now() + 15_000 },
+      });
+      await api.tabs.move(target.id, { index: 0 });
+      return target.id;
+    });
+    expect(guardedId).toBeGreaterThan(0);
+
+    // Give the service worker a moment to process `tabs.onMoved`, then confirm `/one` stayed absent.
+    await panel.waitForTimeout(250);
+    const recordedGuarded = await panel.evaluate(async (id: number) => {
+      const api = (
+        globalThis as unknown as {
+          chrome: {
+            storage: { session: { get(key: string): Promise<{ manualMovedTabs?: number[] }> } };
+          };
+        }
+      ).chrome;
+      const { manualMovedTabs } = await api.storage.session.get('manualMovedTabs');
+      return Array.isArray(manualMovedTabs) && manualMovedTabs.includes(id);
+    }, guardedId);
+    expect(recordedGuarded).toBe(false);
   });
 });

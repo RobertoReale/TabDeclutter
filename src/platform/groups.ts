@@ -33,6 +33,7 @@ import { NO_GROUP_ID } from '../core/types';
 import type { Capabilities } from './capabilities';
 import { caps } from './capabilities';
 import type { MessageKey } from './i18n';
+import { withExtensionMoves } from './storage';
 import { asTabInfos, attempt, NO_WINDOW } from './tabs';
 import type { Attempt, BrowserTab, BrowserTabGroup } from './tabs';
 
@@ -143,6 +144,8 @@ export interface ApplyOptions {
   readonly includePinned?: boolean;
   /** PLAN.md §4.4: a tab already in one of the user's groups is left alone by default. */
   readonly includeGrouped?: boolean;
+  /** Optional tab IDs to leave ungrouped and untouched (e.g. background-opened Ctrl+click tabs). */
+  readonly excludedTabIds?: ReadonlySet<number>;
 }
 
 export type UndoOptions = Pick<ApplyOptions, 'api' | 'capabilities'>;
@@ -187,43 +190,46 @@ export async function applyGroups(
 
   const applied: AppliedGroup[] = [];
   let skipped = 0;
-  for (const group of proposal.groups) {
-    const chosen: number[] = [];
-    for (const tabId of group.tabIds) {
-      const tab = byId.get(tabId);
-      // Closed, or in another window by now: §7.4 moves no tab between windows.
-      if (tab === undefined || tab.windowId !== group.windowId) {
-        skipped += 1;
-        continue;
+  await withExtensionMoves(async () => {
+    for (const group of proposal.groups) {
+      const chosen: number[] = [];
+      for (const tabId of group.tabIds) {
+        const tab = byId.get(tabId);
+        // Closed, or in another window by now: §7.4 moves no tab between windows.
+        if (tab === undefined || tab.windowId !== group.windowId) {
+          skipped += 1;
+          continue;
+        }
+        if (tab.pinned && options.includePinned !== true) continue;
+        if (tab.groupId !== NO_GROUP_ID && options.includeGrouped !== true) continue;
+        if (options.excludedTabIds?.has(tabId)) continue;
+        chosen.push(tabId);
       }
-      if (tab.pinned && options.includePinned !== true) continue;
-      if (tab.groupId !== NO_GROUP_ID && options.includeGrouped !== true) continue;
-      chosen.push(tabId);
-    }
-    if (chosen.length === 0) continue;
+      if (chosen.length === 0) continue;
 
-    const created = await createGroup(api, chosen, group.windowId);
-    skipped += chosen.length - created.tabIds.length;
-    const groupId = created.groupId;
-    if (groupId === null) continue;
+      const created = await createGroup(api, chosen, group.windowId);
+      skipped += chosen.length - created.tabIds.length;
+      const groupId = created.groupId;
+      if (groupId === null) continue;
 
-    await attempt(async () =>
-      api.tabGroups?.update(groupId, {
+      await attempt(async () =>
+        api.tabGroups?.update(groupId, {
+          title: group.title,
+          color: group.color,
+          collapsed: options.collapse === true,
+        }),
+      );
+      applied.push({
+        key: group.key,
+        groupId,
+        windowId: group.windowId,
         title: group.title,
-        color: group.color,
-        collapsed: options.collapse === true,
-      }),
-    );
-    applied.push({
-      key: group.key,
-      groupId,
-      windowId: group.windowId,
-      title: group.title,
-      tabIds: created.tabIds,
-    });
-  }
+        tabIds: created.tabIds,
+      });
+    }
 
-  if (options.sortByGroup === true) await sortByGroup(api, applied, live);
+    if (options.sortByGroup === true) await sortByGroup(api, applied, live);
+  });
   return { snapshot, groups: applied, skipped };
 }
 
@@ -311,19 +317,21 @@ export async function undoGroups(result: ApplyResult, options: UndoOptions = {})
   if (!capabilities.tabGroups) return;
   const api = options.api ?? groupsApi();
 
-  await ungroupAll(
-    api,
-    result.groups.flatMap((group) => [...group.tabIds]),
-  );
+  await withExtensionMoves(async () => {
+    await ungroupAll(
+      api,
+      result.groups.flatMap((group) => [...group.tabIds]),
+    );
 
-  const live = await liveTabs(api);
-  if (live === null) return;
-  const byId = new Map(live.map((tab) => [tab.id, tab]));
-  const here = result.snapshot.filter((entry) => byId.has(entry.tabId));
+    const live = await liveTabs(api);
+    if (live === null) return;
+    const byId = new Map(live.map((tab) => [tab.id, tab]));
+    const here = result.snapshot.filter((entry) => byId.has(entry.tabId));
 
-  await repin(api, here, byId);
-  const groupIds = await restoreGroups(api, here, byId);
-  await restoreOrder(api, here, groupIds);
+    await repin(api, here, byId);
+    const groupIds = await restoreGroups(api, here, byId);
+    await restoreOrder(api, here, groupIds);
+  });
 }
 
 /** Pinned again, for the tabs that were pinned and are not any more. */
@@ -611,6 +619,7 @@ export interface SavePlanGroupsResult {
 
 export interface SavePlanGroupsOptions {
   readonly focusedWindowId?: number;
+  readonly excludedTabIds?: ReadonlySet<number>;
   readonly api?: PlanGroupsApi;
   readonly capabilities?: Capabilities;
 }
@@ -662,7 +671,7 @@ export async function savePlanAsTabGroups(
   if (live === null) return { ...NOTHING_SAVED, skipped: proposed };
 
   const existing = await liveGroups(groupsCompat);
-  const plan = planNativeTabGroups(clusters, live, options.focusedWindowId);
+  const plan = planNativeTabGroups(clusters, live, options.focusedWindowId, options.excludedTabIds);
   if (plan.items.length === 0) return { ...NOTHING_SAVED, skipped: plan.skipped };
 
   const byId = new Map(live.map((tab) => [tab.id, tab]));
@@ -682,64 +691,66 @@ export async function savePlanAsTabGroups(
   const changedTabIds: number[] = [];
   let skipped = plan.skipped;
 
-  for (const item of plan.items) {
-    const failedMoves = new Set<number>();
-    for (const tabId of item.moveTabIds) {
-      const moved = await attempt(() =>
-        api.tabs.move(tabId, { windowId: item.targetWindowId, index: -1 }),
-      );
-      if (!moved.ok) failedMoves.add(tabId);
-    }
-    skipped += failedMoves.size;
-
-    const toGroup = item.groupTabIds.filter((tabId) => !failedMoves.has(tabId));
-    if (toGroup.length === 0) continue;
-
-    if (item.reuseGroupId !== null) {
-      const joined = await joinGroup(api, toGroup, item.reuseGroupId);
-      skipped += toGroup.length - joined.length;
-      if (joined.length === 0) continue;
-
-      const prev = existing.get(item.reuseGroupId);
-      if (prev === undefined || prev.title === '') {
-        await attempt(async () =>
-          api.tabGroups?.update(item.reuseGroupId!, {
-            title: item.title,
-            color: item.color,
-          }),
+  await withExtensionMoves(async () => {
+    for (const item of plan.items) {
+      const failedMoves = new Set<number>();
+      for (const tabId of item.moveTabIds) {
+        const moved = await attempt(() =>
+          api.tabs.move(tabId, { windowId: item.targetWindowId, index: -1 }),
         );
+        if (!moved.ok) failedMoves.add(tabId);
       }
-      changedTabIds.push(...joined);
+      skipped += failedMoves.size;
+
+      const toGroup = item.groupTabIds.filter((tabId) => !failedMoves.has(tabId));
+      if (toGroup.length === 0) continue;
+
+      if (item.reuseGroupId !== null) {
+        const joined = await joinGroup(api, toGroup, item.reuseGroupId);
+        skipped += toGroup.length - joined.length;
+        if (joined.length === 0) continue;
+
+        const prev = existing.get(item.reuseGroupId);
+        if (prev === undefined || prev.title === '') {
+          await attempt(async () =>
+            api.tabGroups?.update(item.reuseGroupId!, {
+              title: item.title,
+              color: item.color,
+            }),
+          );
+        }
+        changedTabIds.push(...joined);
+        applied.push({
+          key: item.key,
+          groupId: item.reuseGroupId,
+          windowId: item.targetWindowId,
+          title: prev !== undefined && prev.title !== '' ? prev.title : item.title,
+          tabIds: joined,
+        });
+        continue;
+      }
+
+      const created = await createGroup(groupsCompat, toGroup, item.targetWindowId);
+      skipped += toGroup.length - created.tabIds.length;
+      if (created.groupId === null) continue;
+
+      await attempt(async () =>
+        api.tabGroups?.update(created.groupId!, {
+          title: item.title,
+          color: item.color,
+          collapsed: false,
+        }),
+      );
+      changedTabIds.push(...created.tabIds);
       applied.push({
         key: item.key,
-        groupId: item.reuseGroupId,
+        groupId: created.groupId,
         windowId: item.targetWindowId,
-        title: prev !== undefined && prev.title !== '' ? prev.title : item.title,
-        tabIds: joined,
-      });
-      continue;
-    }
-
-    const created = await createGroup(groupsCompat, toGroup, item.targetWindowId);
-    skipped += toGroup.length - created.tabIds.length;
-    if (created.groupId === null) continue;
-
-    await attempt(async () =>
-      api.tabGroups?.update(created.groupId!, {
         title: item.title,
-        color: item.color,
-        collapsed: false,
-      }),
-    );
-    changedTabIds.push(...created.tabIds);
-    applied.push({
-      key: item.key,
-      groupId: created.groupId,
-      windowId: item.targetWindowId,
-      title: item.title,
-      tabIds: created.tabIds,
-    });
-  }
+        tabIds: created.tabIds,
+      });
+    }
+  });
 
   return {
     snapshot,
@@ -766,94 +777,96 @@ export async function undoSavedPlanGroups(
   const api = options.api ?? planGroupsApi();
   const groupsCompat = api as unknown as GroupsApi;
 
-  await ungroupAll(groupsCompat, result.changedTabIds);
+  await withExtensionMoves(async () => {
+    await ungroupAll(groupsCompat, result.changedTabIds);
 
-  let live = await liveTabs(groupsCompat);
-  if (live === null) return;
-  let byId = new Map(live.map((tab) => [tab.id, tab]));
-  const liveWindowIds = new Set(live.map((tab) => tab.windowId));
-  const here = result.snapshot.filter((entry) => byId.has(entry.tabId));
+    let live = await liveTabs(groupsCompat);
+    if (live === null) return;
+    let byId = new Map(live.map((tab) => [tab.id, tab]));
+    const liveWindowIds = new Set(live.map((tab) => tab.windowId));
+    const here = result.snapshot.filter((entry) => byId.has(entry.tabId));
 
-  const byOrigWindow = new Map<number, SavedTabSnapshot[]>();
-  for (const entry of here) {
-    const list = byOrigWindow.get(entry.windowId);
-    if (list === undefined) byOrigWindow.set(entry.windowId, [entry]);
-    else list.push(entry);
-  }
-
-  const windowMap = new Map<number, number>();
-  let movedCrossWindow = false;
-
-  // Recreate emptied windows first so their tabs leave surviving windows before ordering.
-  for (const [origWindowId, entries] of byOrigWindow) {
-    if (liveWindowIds.has(origWindowId)) {
-      windowMap.set(origWindowId, origWindowId);
-      continue;
+    const byOrigWindow = new Map<number, SavedTabSnapshot[]>();
+    for (const entry of here) {
+      const list = byOrigWindow.get(entry.windowId);
+      if (list === undefined) byOrigWindow.set(entry.windowId, [entry]);
+      else list.push(entry);
     }
-    if (typeof api.windows?.create !== 'function') continue;
-    const ordered = entries.slice().sort((left, right) => left.index - right.index);
-    const [first, ...rest] = ordered;
-    if (first === undefined) continue;
-    const created = await attempt(() =>
-      api.windows!.create({
-        tabId: first.tabId,
-        focused: origWindowId === result.focusedWindowId,
-      }),
-    );
-    const newWindowId = created.ok ? created.value?.id : undefined;
-    if (newWindowId === undefined) continue;
-    windowMap.set(origWindowId, newWindowId);
-    movedCrossWindow = true;
-    for (const entry of rest) {
-      await attempt(() => api.tabs.move(entry.tabId, { windowId: newWindowId, index: -1 }));
-    }
-  }
 
-  // Return tabs that moved out of surviving windows.
-  for (const [origWindowId, entries] of byOrigWindow) {
-    if (!liveWindowIds.has(origWindowId)) continue;
-    const ordered = entries.slice().sort((left, right) => left.index - right.index);
-    for (const entry of ordered) {
-      const current = byId.get(entry.tabId);
-      if (current === undefined || current.windowId === origWindowId) continue;
-      const moved = await attempt(() =>
-        api.tabs.move(entry.tabId, { windowId: origWindowId, index: -1 }),
+    const windowMap = new Map<number, number>();
+    let movedCrossWindow = false;
+
+    // Recreate emptied windows first so their tabs leave surviving windows before ordering.
+    for (const [origWindowId, entries] of byOrigWindow) {
+      if (liveWindowIds.has(origWindowId)) {
+        windowMap.set(origWindowId, origWindowId);
+        continue;
+      }
+      if (typeof api.windows?.create !== 'function') continue;
+      const ordered = entries.slice().sort((left, right) => left.index - right.index);
+      const [first, ...rest] = ordered;
+      if (first === undefined) continue;
+      const created = await attempt(() =>
+        api.windows!.create({
+          tabId: first.tabId,
+          focused: origWindowId === result.focusedWindowId,
+        }),
       );
-      if (moved.ok) movedCrossWindow = true;
+      const newWindowId = created.ok ? created.value?.id : undefined;
+      if (newWindowId === undefined) continue;
+      windowMap.set(origWindowId, newWindowId);
+      movedCrossWindow = true;
+      for (const entry of rest) {
+        await attempt(() => api.tabs.move(entry.tabId, { windowId: newWindowId, index: -1 }));
+      }
     }
-  }
 
-  if (movedCrossWindow) {
-    const refreshed = await liveTabs(groupsCompat);
-    if (refreshed !== null) {
-      live = refreshed;
-      byId = new Map(live.map((tab) => [tab.id, tab]));
+    // Return tabs that moved out of surviving windows.
+    for (const [origWindowId, entries] of byOrigWindow) {
+      if (!liveWindowIds.has(origWindowId)) continue;
+      const ordered = entries.slice().sort((left, right) => left.index - right.index);
+      for (const entry of ordered) {
+        const current = byId.get(entry.tabId);
+        if (current === undefined || current.windowId === origWindowId) continue;
+        const moved = await attempt(() =>
+          api.tabs.move(entry.tabId, { windowId: origWindowId, index: -1 }),
+        );
+        if (moved.ok) movedCrossWindow = true;
+      }
     }
-  }
 
-  const remapped: SavedTabSnapshot[] = here.map((entry) => {
-    const mappedWindow = windowMap.get(entry.windowId) ?? entry.windowId;
-    return mappedWindow === entry.windowId
-      ? entry
-      : {
-          ...entry,
-          windowId: mappedWindow,
-          ...(entry.group === undefined
-            ? {}
-            : { group: { ...entry.group, windowId: mappedWindow } }),
-        };
+    if (movedCrossWindow) {
+      const refreshed = await liveTabs(groupsCompat);
+      if (refreshed !== null) {
+        live = refreshed;
+        byId = new Map(live.map((tab) => [tab.id, tab]));
+      }
+    }
+
+    const remapped: SavedTabSnapshot[] = here.map((entry) => {
+      const mappedWindow = windowMap.get(entry.windowId) ?? entry.windowId;
+      return mappedWindow === entry.windowId
+        ? entry
+        : {
+            ...entry,
+            windowId: mappedWindow,
+            ...(entry.group === undefined
+              ? {}
+              : { group: { ...entry.group, windowId: mappedWindow } }),
+          };
+    });
+
+    if (typeof api.tabs.update === 'function') {
+      await repin(groupsCompat, remapped, byId);
+    }
+    const groupIds = await restoreGroups(groupsCompat, remapped, byId);
+    await restoreOrder(groupsCompat, remapped, groupIds);
+
+    if (movedCrossWindow && typeof api.tabs.update === 'function') {
+      for (const entry of remapped) {
+        if (!entry.active) continue;
+        await attempt(() => api.tabs.update!(entry.tabId, { active: true }));
+      }
+    }
   });
-
-  if (typeof api.tabs.update === 'function') {
-    await repin(groupsCompat, remapped, byId);
-  }
-  const groupIds = await restoreGroups(groupsCompat, remapped, byId);
-  await restoreOrder(groupsCompat, remapped, groupIds);
-
-  if (movedCrossWindow && typeof api.tabs.update === 'function') {
-    for (const entry of remapped) {
-      if (!entry.active) continue;
-      await attempt(() => api.tabs.update!(entry.tabId, { active: true }));
-    }
-  }
 }

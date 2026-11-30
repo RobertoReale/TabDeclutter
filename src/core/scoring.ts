@@ -187,27 +187,12 @@ export function keepKey(url: string): string {
   return normalizeUrl(url, DEFAULT_MATCH_OPTIONS);
 }
 
-/** The host of `url`, lower-case, or `''` when it has none (`about:blank`, a file). */
-function hostOf(url: string): string {
-  return parseUrl(url)?.hostname.toLowerCase() ?? '';
-}
-
-/**
- * Normalizes a "Siti protetti" list once per `scoreTabs` call: `*.atlassian.net` and
- * `atlassian.net` mean the same domain, and empty entries are dropped upfront.
- */
 function normalizeProtectedSites(sites: readonly string[] | undefined): readonly string[] {
-  if (sites === undefined || sites.length === 0) return [];
-  const normalized: string[] = [];
-  for (const pattern of sites) {
-    let domain = pattern.trim().toLowerCase();
-    if (domain.startsWith('*.')) domain = domain.slice(2);
-    if (domain !== '') normalized.push(domain);
-  }
-  return normalized;
+  return (sites ?? [])
+    .map((p) => p.trim().toLowerCase().replace(/^\*\./, ''))
+    .filter((d) => d !== '');
 }
 
-/** A pre-normalized "Siti protetti" domain against a lower-cased host. */
 function matchesNormalizedSite(domain: string, host: string): boolean {
   return host === domain || host.endsWith(`.${domain}`);
 }
@@ -215,8 +200,8 @@ function matchesNormalizedSite(domain: string, host: string): boolean {
 /** Whether `url` (including a tab-suspender wrapper) belongs to any domain in `protectedSites`. */
 export function isProtectedSite(url: string, protectedSites: readonly string[]): boolean {
   const sites = normalizeProtectedSites(protectedSites);
-  if (sites.length === 0) return false;
-  const host = hostOf(unwrapSuspendedUrl(url));
+  const host =
+    sites.length === 0 ? '' : (parseUrl(unwrapSuspendedUrl(url))?.hostname.toLowerCase() ?? '');
   return host !== '' && sites.some((domain) => matchesNormalizedSite(domain, host));
 }
 
@@ -271,55 +256,6 @@ interface WindowFacts {
 interface RolledTab {
   readonly fact: TabFacts;
   readonly window: WindowFacts;
-}
-
-function rollUpWindows(facts: readonly TabFacts[]): {
-  rolled: readonly RolledTab[];
-  /** In the order the windows first appear in `facts`. */
-  windows: readonly WindowFacts[];
-} {
-  const byId = new Map<number, WindowFacts>();
-  const rolled: RolledTab[] = [];
-
-  for (const fact of facts) {
-    const windowId = fact.tab.windowId;
-    let window = byId.get(windowId);
-    if (window === undefined) {
-      window = { windowId, tabCount: 1, idleMs: fact.idleMs, closeCount: 0 };
-      byId.set(windowId, window);
-    } else {
-      window.tabCount += 1;
-      window.idleMs = Math.min(window.idleMs, fact.idleMs);
-    }
-    rolled.push({ fact, window });
-  }
-
-  return { rolled, windows: [...byId.values()] };
-}
-
-/** For each duplicate set, which tab survives: the others are the duplicates. */
-function mapDuplicates(
-  sets: readonly DuplicateSet[],
-  settings: Settings,
-  createdAt: Record<number, number>,
-  context: ScoringContext,
-): Map<number, number> {
-  const duplicateOf = new Map<number, number>();
-  const keepContext = {
-    settings: settings.guard,
-    createdAt,
-    navigatedTabIds: context.navigatedTabIds,
-    focusedWindowId: context.focusedWindowId,
-  };
-
-  for (const set of sets) {
-    const keeper = chooseTabToKeep(set.tabs, keepContext);
-    if (keeper === null) continue;
-    for (const tab of set.tabs) {
-      if (tab.id !== keeper.id) duplicateOf.set(tab.id, keeper.id);
-    }
-  }
-  return duplicateOf;
 }
 
 /** The tabs sharing a page bar the query string, and two of them to point at. */
@@ -390,15 +326,6 @@ function indexDuplicatesAndNear(
   return { sets, near: places };
 }
 
-/** The other tab showing nearly this page, or `undefined` when there is none. */
-function nearDuplicateOf(tabId: number, places: Map<number, NearPlace>): number | undefined {
-  // A tab with no place is one the grouping left out: hidden, empty or whitelisted.
-  const place = places.get(tabId);
-  if (place === undefined) return undefined;
-  if (place.group.first.key !== place.exact) return place.group.first.id;
-  return place.group.other?.id;
-}
-
 /** Step 1, in the order PLAN.md §6.4 lists it. `undefined` means "not protected". */
 function protectionOf(
   fact: TabFacts,
@@ -415,10 +342,8 @@ function protectionOf(
   if (tab.active) return 'active';
   if (fact.type === 'own') return 'own-page';
 
-  // The host is parsed only for a user who has protected sites: on a thousand tabs that
-  // is a thousand URL parses saved (PLAN.md §11).
   if (protectedSites.length > 0) {
-    const host = hostOf(fact.url);
+    const host = parseUrl(fact.url)?.hostname.toLowerCase() ?? '';
     if (host !== '' && protectedSites.some((domain) => matchesNormalizedSite(domain, host))) {
       return 'protected-site';
     }
@@ -439,56 +364,21 @@ function protectionOf(
   return undefined;
 }
 
-/**
- * Step 3's inactivity curve (PLAN.md §6.4): nothing at all when the tab was just used,
- * the full weight once it has been idle for `staleDays`, and a logarithm in between so
- * the first days count for more than the later ones.
- */
-function inactivityPoints(idleMs: number, staleDays: number, config: ScoringConfig): number {
-  const days = idleMs / DAY;
-  // `staleDays` comes from the settings, where the UI offers 1 to 30; a 0 would divide by
-  // zero, so it is read as the shortest span the curve can describe.
-  const span = Math.log(1 + Math.max(1, staleDays));
-  return Math.round(config.inactivityPoints * clamp(Math.log(1 + days) / span, 0, 1));
-}
-
-/** The transient page types and what each is worth, once the tab has gone quiet. */
 function transientReason(fact: TabFacts, config: ScoringConfig): Reason | undefined {
   if (fact.idleMs <= config.transientMinIdleMs) return undefined;
-  switch (fact.type) {
-    case 'search':
-    case 'auth':
-      return { code: fact.type, points: config.transientPoints };
-    case 'browser-internal':
-      // Extension document viewers (`chrome-extension://…` / `moz-extension://…`, e.g. Office
-      // or PDF viewers) are not browser settings pages and should not be treated as transient.
-      return /^(?:chrome|moz)-extension:/i.test(fact.url)
-        ? undefined
-        : { code: 'browser-internal', points: config.transientPoints };
-    case 'error':
-      return { code: 'error', points: config.errorPoints };
-    default:
-      return undefined;
+  if (fact.type === 'search' || fact.type === 'auth') {
+    return { code: fact.type, points: config.transientPoints };
   }
+  if (fact.type === 'browser-internal') {
+    return /^(?:chrome|moz)-extension:/i.test(fact.url)
+      ? undefined
+      : { code: 'browser-internal', points: config.transientPoints };
+  }
+  return fact.type === 'error' ? { code: 'error', points: config.errorPoints } : undefined;
 }
 
-function bucketOf(score: number, config: ScoringConfig): Bucket {
-  if (score >= config.closeBucketMin) return 'close';
-  if (score >= config.reviewBucketMin) return 'review';
-  return 'keep';
-}
-
-/**
- * The headline reason, by the priority of PLAN.md §6.4 — the one place that priority is
- * written down, which is why step 2 asks this function too instead of naming its own.
- *
- * `transient` is only ever the headline for a page that was consulted and left behind: an
- * error page gets its points but never the sentence, because "this page failed" says
- * nothing about whether to close it.
- */
 function primaryReasonOf(reasons: readonly Reason[]): PrimaryReason {
   const has = (code: ReasonCode): boolean => reasons.some((reason) => reason.code === code);
-
   if (has('duplicate')) return 'duplicate';
   if (has('blank')) return 'blank';
   if (has('search') || has('auth') || has('browser-internal')) return 'transient';
@@ -496,12 +386,6 @@ function primaryReasonOf(reasons: readonly Reason[]): PrimaryReason {
   return 'review';
 }
 
-/**
- * The uselessness score of every tab, and the window roll-up the §4.3 card needs.
- *
- * `now` is injected and nothing else reads a clock, so the answer is a function of the
- * arguments alone. Tabs come back in the order they were given.
- */
 export function scoreTabs(
   tabs: readonly TabInfo[],
   activity: ActivityStore,
@@ -513,13 +397,24 @@ export function scoreTabs(
   const isWhitelisted = context.isWhitelisted ?? ((): boolean => false);
   const staleMs = Math.max(1, settings.staleDays) * DAY;
 
-  const facts = tabs.map((tab) => factsOf(tab, activity, now, context.ownOrigin));
-  const { rolled, windows } = rollUpWindows(facts);
-
   const createdAt: Record<number, number> = {};
+  const byWin = new Map<number, WindowFacts>();
+  const facts: TabFacts[] = [];
+  const rolled: RolledTab[] = [];
   for (const tab of tabs) {
-    const record = activity[tab.id];
-    if (record !== undefined) createdAt[tab.id] = record.createdAt;
+    const fact = factsOf(tab, activity, now, context.ownOrigin);
+    facts.push(fact);
+    const rec = activity[tab.id];
+    if (rec !== undefined) createdAt[tab.id] = rec.createdAt;
+    let win = byWin.get(tab.windowId);
+    if (win === undefined) {
+      win = { windowId: tab.windowId, tabCount: 1, idleMs: fact.idleMs, closeCount: 0 };
+      byWin.set(tab.windowId, win);
+    } else {
+      win.tabCount += 1;
+      win.idleMs = Math.min(win.idleMs, fact.idleMs);
+    }
+    rolled.push({ fact, window: win });
   }
 
   const indexed = indexDuplicatesAndNear(
@@ -529,6 +424,20 @@ export function scoreTabs(
     context.duplicates === undefined,
   );
   const sets = context.duplicates ?? indexed.sets;
+  const duplicateOf = new Map<number, number>();
+  const keepContext = {
+    settings: settings.guard,
+    createdAt,
+    navigatedTabIds: context.navigatedTabIds,
+    focusedWindowId: context.focusedWindowId,
+  };
+  for (const set of sets) {
+    const keeper = chooseTabToKeep(set.tabs, keepContext);
+    if (keeper !== null) {
+      for (const tab of set.tabs) if (tab.id !== keeper.id) duplicateOf.set(tab.id, keeper.id);
+    }
+  }
+
   const pass: Pass = {
     config,
     settings,
@@ -538,7 +447,7 @@ export function scoreTabs(
     protectedSites: normalizeProtectedSites(context.protectedSites),
     hasKeeps: context.keeps !== undefined && Object.keys(context.keeps).length > 0,
     hasBookmarks: context.bookmarkedUrls !== undefined && context.bookmarkedUrls.size > 0,
-    duplicateOf: mapDuplicates(sets, settings, createdAt, context),
+    duplicateOf,
     near: indexed.near,
   };
 
@@ -551,7 +460,7 @@ export function scoreTabs(
 
   return {
     tabs: scored,
-    windows: windows.map((window) => ({
+    windows: [...byWin.values()].map((window) => ({
       windowId: window.windowId,
       tabCount: window.tabCount,
       closeCount: window.closeCount,
@@ -589,7 +498,12 @@ function scoreOne(fact: TabFacts, window: WindowFacts, pass: Pass): ScoredTab {
   const finish = (reasons: readonly Reason[], score: number, multiplier = 1): ScoredTab => ({
     ...common,
     score,
-    bucket: bucketOf(score, config),
+    bucket:
+      score >= config.closeBucketMin
+        ? 'close'
+        : score >= config.reviewBucketMin
+          ? 'review'
+          : 'keep',
     primaryReason: primaryReasonOf(reasons),
     reasons,
     multiplier,
@@ -630,7 +544,10 @@ function scoreOne(fact: TabFacts, window: WindowFacts, pass: Pass): ScoredTab {
   // the "why" panel of §6.5 adds up to the number the user is shown.
   const reasons: Reason[] = [];
 
-  const stalePoints = inactivityPoints(fact.idleMs, settings.staleDays, config);
+  const stalePoints = Math.round(
+    config.inactivityPoints *
+      clamp(Math.log(1 + fact.idleMs / DAY) / Math.log(1 + Math.max(1, settings.staleDays)), 0, 1),
+  );
   if (stalePoints > 0) reasons.push({ code: 'stale', points: stalePoints, idleMs: fact.idleMs });
 
   const transient = transientReason(fact, config);
@@ -648,7 +565,13 @@ function scoreOne(fact: TabFacts, window: WindowFacts, pass: Pass): ScoredTab {
     });
   }
 
-  const otherTabId = nearDuplicateOf(fact.tab.id, pass.near);
+  const place = pass.near.get(fact.tab.id);
+  const otherTabId =
+    place === undefined
+      ? undefined
+      : place.group.first.key !== place.exact
+        ? place.group.first.id
+        : place.group.other?.id;
   if (otherTabId !== undefined) {
     reasons.push({ code: 'near-duplicate', points: config.nearDuplicatePoints, otherTabId });
   }

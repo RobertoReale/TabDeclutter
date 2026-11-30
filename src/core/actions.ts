@@ -45,57 +45,26 @@ export function archiveEntries(
   options: ArchiveOptions = {},
 ): readonly ArchivedTab[] {
   const reason = options.reason ?? 'manual';
+  const ts = now.toString(36);
   return tabs.map((tab) => {
-    const entry: ArchivedTab = {
-      id: archiveId(tab.id, now),
+    const favIconUrl = tab.favIconUrl?.startsWith('data:') ? tab.favIconUrl : undefined;
+    const rawGroup =
+      tab.groupId === NO_GROUP_ID ? undefined : options.groupTitles?.get(tab.groupId);
+    const groupTitle = rawGroup || undefined;
+    const duplicateOfUrl = options.duplicateOfUrl?.get(tab.id);
+    return {
+      id: `${ts}-${tab.id.toString(36)}`,
       url: tabUrl(tab),
       title: tab.title,
       closedAt: now,
       reason,
       windowId: tab.windowId,
       index: tab.index,
-    };
-    const favIconUrl = dataFavicon(tab.favIconUrl);
-    const groupTitle = groupTitleOf(tab, options.groupTitles);
-    const duplicateOfUrl = options.duplicateOfUrl?.get(tab.id);
-    return {
-      ...entry,
       ...(favIconUrl === undefined ? {} : { favIconUrl }),
       ...(groupTitle === undefined ? {} : { groupTitle }),
       ...(duplicateOfUrl === undefined ? {} : { duplicateOfUrl }),
     };
   });
-}
-
-/**
- * `ArchivedTab.id` is ours, not the browser's: tab ids are reused, and the archive
- * outlives the tab by weeks.
- *
- * The moment of the close and the id the tab had while it lived are enough to be unique:
- * a tab id belongs to one tab at a time, so it can appear in only one close, and two
- * closes of the same tab are two different tabs with two different moments.
- */
-function archiveId(tabId: number, closedAt: number): string {
-  return `${closedAt.toString(36)}-${tabId.toString(36)}`;
-}
-
-/** Invariant 1: a remote icon is dropped, an inline one costs nothing to keep. */
-function dataFavicon(favIconUrl: string | undefined): string | undefined {
-  return favIconUrl !== undefined && favIconUrl.startsWith('data:') ? favIconUrl : undefined;
-}
-
-/**
- * PLAN.md §5.5: a group id does not survive a restart and Firefox's `sessions` never
- * reports one, so the title is the only handle an archive entry can keep. A group with no
- * title is nothing a restore could look up, and is left out.
- */
-function groupTitleOf(
-  tab: TabInfo,
-  groupTitles: ReadonlyMap<number, string> | undefined,
-): string | undefined {
-  if (tab.groupId === NO_GROUP_ID) return undefined;
-  const title = groupTitles?.get(tab.groupId);
-  return title === undefined || title === '' ? undefined : title;
 }
 
 export interface SafeguardInput {

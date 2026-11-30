@@ -171,6 +171,13 @@ export function registerTracker(options: TrackerOptions = {}): Tracker {
     return record;
   }
 
+  function touch(current: ActivityStore, tabId: number, patch: Partial<TabActivity>): void {
+    const record = current[tabId];
+    if (record === undefined) return;
+    current[tabId] = { ...record, ...patch };
+    mark(tabId);
+  }
+
   /** Charges the tab that was in the foreground for the time it spent there. */
   async function endPeriod(current: ActivityStore, at: number): Promise<void> {
     const period = await foregroundItem.getValue();
@@ -178,12 +185,10 @@ export function registerTracker(options: TrackerOptions = {}): Tracker {
     await foregroundItem.setValue(null);
     const record = current[period.tabId];
     if (record === undefined) return;
-    current[period.tabId] = {
-      ...record,
+    touch(current, period.tabId, {
       lastActiveAt: Math.max(record.lastActiveAt, at),
       foregroundMs: record.foregroundMs + Math.max(0, at - period.since),
-    };
-    mark(period.tabId);
+    });
   }
 
   async function startPeriod(
@@ -193,10 +198,7 @@ export function registerTracker(options: TrackerOptions = {}): Tracker {
     at: number,
   ): Promise<void> {
     await foregroundItem.setValue({ tabId, windowId, since: at });
-    const record = current[tabId];
-    if (record === undefined) return;
-    current[tabId] = { ...record, lastActiveAt: at };
-    mark(tabId);
+    touch(current, tabId, { lastActiveAt: at });
   }
 
   browser.tabs.onCreated.addListener((tab: TabLike) => {
@@ -223,8 +225,7 @@ export function registerTracker(options: TrackerOptions = {}): Tracker {
       await endPeriod(current, at);
       const record = await recordOf(current, info.tabId, at);
       if (record !== undefined) {
-        current[info.tabId] = { ...record, activations: record.activations + 1, lastActiveAt: at };
-        mark(info.tabId);
+        touch(current, info.tabId, { activations: record.activations + 1, lastActiveAt: at });
       }
       await startPeriod(current, info.tabId, info.windowId ?? NO_WINDOW, at);
     });
@@ -238,7 +239,9 @@ export function registerTracker(options: TrackerOptions = {}): Tracker {
     handle(async () => {
       const current = await load();
       await endPeriod(current, at);
-      if (windowId === noWindowId()) return;
+      if (windowId === ((browser as unknown as TrackerApi).windows?.WINDOW_ID_NONE ?? NO_WINDOW)) {
+        return;
+      }
       const [active] = await browser.tabs.query({ active: true, windowId });
       const tabId = active?.id;
       if (active === undefined || tabId === undefined) return;
@@ -257,12 +260,10 @@ export function registerTracker(options: TrackerOptions = {}): Tracker {
       if (record === undefined) return;
       // Navigating is using a tab, but only the one the user is looking at: a background
       // tab that redirects itself has not been touched (PLAN.md §6.1).
-      current[tabId] = {
-        ...record,
+      touch(current, tabId, {
         url: unwrapSuspendedUrl(url),
         lastActiveAt: tab.active === true ? at : record.lastActiveAt,
-      };
-      mark(tabId);
+      });
     });
   });
 
@@ -305,7 +306,7 @@ export function registerTracker(options: TrackerOptions = {}): Tracker {
     touched.clear();
     replaceAll = true;
     dirty = true;
-    for (const tab of tabs) mark(tab.id);
+    for (const tab of tabs) touched.add(tab.id);
     await writeNow();
   }
 
@@ -349,10 +350,8 @@ export function registerTracker(options: TrackerOptions = {}): Tracker {
   return { flush: write };
 }
 
-/** The tabs as `reconcile.ts` wants them: the ones with an id, in the browser's order. */
 async function currentTabs(): Promise<ReconcileTab[]> {
-  const tabs = (await browser.tabs.query({})) as TabLike[];
-  return tabs
+  return ((await browser.tabs.query({})) as TabLike[])
     .filter((tab): tab is TabLike & { id: number } => tab.id !== undefined)
     .map(asReconcileTab);
 }
@@ -367,12 +366,10 @@ function asReconcileTab(tab: TabLike & { id?: number }): ReconcileTab {
   };
 }
 
-/** A tab that is still loading has its destination in `pendingUrl` and `url: ''`. */
 function urlOf(tab: TabLike): string {
   return tabUrl({ url: tab.url ?? '', pendingUrl: tab.pendingUrl });
 }
 
-/** Firefox restores these with the tab, so they are the first thing a restart reads. */
 async function readSessionValues(
   sessions: SessionTabValues,
   tabs: readonly ReconcileTab[],
@@ -380,7 +377,15 @@ async function readSessionValues(
   const restored: ActivityStore = {};
   for (const tab of tabs) {
     try {
-      const value = parse(await sessions.getTabValue(tab.id, SESSION_KEY));
+      const raw = await sessions.getTabValue(tab.id, SESSION_KEY);
+      let value: unknown = raw;
+      if (typeof raw === 'string') {
+        try {
+          value = JSON.parse(raw);
+        } catch {
+          value = undefined;
+        }
+      }
       if (isTabActivity(value)) restored[tab.id] = value;
     } catch (error: unknown) {
       await report(error);
@@ -438,35 +443,17 @@ async function saveSessionValues(
   }
 }
 
-/** `setTabValue` may store an object or a string, so a read may give back either. */
-function parse(value: unknown): unknown {
-  if (typeof value !== 'string') return value;
-  try {
-    return JSON.parse(value);
-  } catch {
-    return undefined;
-  }
-}
-
 /** The pieces of the extension API this module cannot name through WXT's types. */
 interface TrackerApi {
   readonly sessions?: Partial<SessionTabValues>;
   readonly windows?: { readonly WINDOW_ID_NONE?: number };
 }
 
-function api(): TrackerApi {
-  return browser as unknown as TrackerApi;
-}
-
 function sessionApi(): SessionTabValues | undefined {
-  const sessions = api().sessions;
+  const sessions = (browser as unknown as TrackerApi).sessions;
   return typeof sessions?.getTabValue === 'function' && typeof sessions.setTabValue === 'function'
     ? (sessions as SessionTabValues)
     : undefined;
-}
-
-function noWindowId(): number {
-  return api().windows?.WINDOW_ID_NONE ?? NO_WINDOW;
 }
 
 async function getTab(tabId: number): Promise<TabLike | undefined> {

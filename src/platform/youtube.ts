@@ -119,11 +119,9 @@ export type YouTubeFetcher = (
   signal: AbortSignal,
 ) => Promise<ParsedYouTubeDuration | null>;
 
-/** Runs `action` under an `AbortSignal` bounded by `timeoutMs` and linked to optional `outer`. */
-export async function withAbortTimeout<T>(
-  timeoutMs: number,
+async function withLinkedAbort<T>(
   outer: AbortSignal | undefined,
-  action: (signal: AbortSignal) => Promise<T>,
+  action: (controller: AbortController) => Promise<T>,
 ): Promise<T> {
   const controller = new AbortController();
   const onAbort = (): void => {
@@ -131,16 +129,30 @@ export async function withAbortTimeout<T>(
   };
   if (outer?.aborted) onAbort();
   else outer?.addEventListener('abort', onAbort, { once: true });
-  const timer = setTimeout(() => {
-    controller.abort(new DOMException('', 'TimeoutError'));
-  }, timeoutMs);
-  (timer as unknown as { unref?: () => void }).unref?.();
   try {
-    return await action(controller.signal);
+    return await action(controller);
   } finally {
-    clearTimeout(timer);
     outer?.removeEventListener('abort', onAbort);
   }
+}
+
+/** Runs `action` under an `AbortSignal` bounded by `timeoutMs` and linked to optional `outer`. */
+export function withAbortTimeout<T>(
+  timeoutMs: number,
+  outer: AbortSignal | undefined,
+  action: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  return withLinkedAbort(outer, async (controller) => {
+    const timer = setTimeout(() => {
+      controller.abort(new DOMException('', 'TimeoutError'));
+    }, timeoutMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    try {
+      return await action(controller.signal);
+    } finally {
+      clearTimeout(timer);
+    }
+  });
 }
 
 /**
@@ -381,9 +393,11 @@ export interface ResolveLikedYouTubeResult {
   readonly checkedCount: number;
 }
 
-const emptyLiked = (
-  status: ResolveLikedYouTubeResult['status'],
-): ResolveLikedYouTubeResult => ({ status, likedVideoIds: new Set(), checkedCount: 0 });
+const emptyLiked = (status: ResolveLikedYouTubeResult['status']): ResolveLikedYouTubeResult => ({
+  status,
+  likedVideoIds: new Set(),
+  checkedCount: 0,
+});
 
 /**
  * Resolves which YouTube video IDs among `tabs` (including suspended/discarded tabs without
@@ -409,26 +423,20 @@ export async function resolveLikedYouTubeVideos(
   }
   if (options.signal?.aborted) return emptyLiked('unavailable');
 
-  const controller = new AbortController();
-  const onAbort = (): void => {
-    controller.abort(options.signal?.reason);
-  };
-  options.signal?.addEventListener('abort', onAbort, { once: true });
-
   const likedVideoIds = new Set<string>();
   const total = videoIds.length;
   let done = 0;
   let checkedCount = 0;
   let loggedOut = false;
 
-  try {
+  const aborted = await withLinkedAbort(options.signal, async (controller) => {
     options.onProgress?.(0, total);
     const playlist = await (options.playlistFetcher ?? ((s) => fetchYouTubeLikedPlaylist(s)))(
       controller.signal,
     );
-    if (controller.signal.aborted) return { status: 'unavailable', likedVideoIds, checkedCount };
+    if (controller.signal.aborted) return 'aborted' as const;
     if (playlist !== null) {
-      if (playlist.loggedIn === false) return emptyLiked('logged-out');
+      if (playlist.loggedIn === false) return 'logged-out' as const;
       for (const id of videoIds) {
         if (playlist.likedIds.has(id)) {
           likedVideoIds.add(id);
@@ -455,11 +463,11 @@ export async function resolveLikedYouTubeVideos(
         }
       });
     }
-  } finally {
-    options.signal?.removeEventListener('abort', onAbort);
-  }
+    return null;
+  });
 
-  if (loggedOut) return emptyLiked('logged-out');
+  if (aborted === 'aborted') return { status: 'unavailable', likedVideoIds, checkedCount };
+  if (aborted === 'logged-out' || loggedOut) return emptyLiked('logged-out');
   if (checkedCount === 0 && likedVideoIds.size === 0) return emptyLiked('unavailable');
   return { status: 'ok', likedVideoIds, checkedCount };
 }

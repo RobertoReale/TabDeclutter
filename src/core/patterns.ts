@@ -56,59 +56,24 @@ export interface CompiledPatterns {
   readonly errors: readonly PatternError[];
 }
 
-/** The six flags the reference extension recognizes. `/x/d` is not a regex line there. */
-const REGEX_FLAGS = /^[gimsuy]*$/;
-
 /** `g` and `y` move `lastIndex`, which would make `match` depend on its history. */
 const STATEFUL_FLAGS = /[gy]/g;
 
-/** Everything a regular expression reads as syntax. `*` is handled on its own. */
-const METACHARACTER = /[.+?^${}()|[\]\\]/;
-
 function toLines(patterns: string | readonly string[]): readonly string[] {
-  // Split on `\n` alone: a `\r` then goes with the surrounding spaces when the line is
-  // trimmed, so a list pasted from a Windows editor behaves like any other.
   return typeof patterns === 'string' ? patterns.split('\n') : patterns;
 }
 
-/**
- * The literal-with-`*` form, as an anchored regular expression.
- *
- * Cannot throw: every character that is not `*` is either escaped or has no meaning in
- * a pattern. That matters more than it looks — a whitelist is a place where the user
- * types, and PLAN.md §8.3 asks for "never a crash".
- */
 function wildcardToRegExp(pattern: string): RegExp {
-  // One trailing slash off and an optional one back on, so that a pattern written
-  // `https://example.com/` also covers the URL without the slash, and the other way
-  // round. The browser is not consistent about it either (`chrome://newtab/`).
-  const trimmedSlash = pattern.replace(/\/$/, '');
-  let source = '^';
-  for (const character of trimmedSlash) {
-    if (character === '*') source += '.*';
-    else if (METACHARACTER.test(character)) source += `\\${character}`;
-    else source += character;
-  }
-  return new RegExp(`${source}\\/?$`);
+  const body = pattern
+    .replace(/\/$/, '')
+    .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*/g, '.*');
+  return new RegExp(`^${body}\\/?$`);
 }
 
-/**
- * The `/body/flags` form, or `null` when the line is a wildcard pattern.
- *
- * The reference extension reads it with `/^\/(.+)\/([gimsuy]*)$/`. Written out by hand
- * instead, because the capture groups of a match are typed as possibly absent and
- * re-checking them would add two branches no input can reach. Equivalent: `(.+)` is
- * greedy, so the closing slash is the last one in the line — any earlier candidate would
- * leave a `/` among the flags, which they do not allow.
- */
 function regexLine(pattern: string): { body: string; flags: string } | null {
-  if (!pattern.startsWith('/')) return null;
-  const close = pattern.lastIndexOf('/');
-  // `(.+)`: at least one character between the two slashes, so `/` and `//` are literals.
-  if (close < 2) return null;
-  const flags = pattern.slice(close + 1);
-  if (!REGEX_FLAGS.test(flags)) return null;
-  return { body: pattern.slice(1, close), flags };
+  const match = /^\/(.+)\/([gimsuy]*)$/.exec(pattern);
+  return match === null ? null : { body: match[1]!, flags: match[2]! };
 }
 
 function countWildcards(pattern: string): number {

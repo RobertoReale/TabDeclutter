@@ -56,6 +56,7 @@ import {
 } from '@/platform/storage';
 import {
   activateTab,
+  attempt,
   closeTabs,
   getTab,
   moveTab,
@@ -262,7 +263,7 @@ export interface Guard extends GuardActions {
 export function registerGuard(options: GuardOptions = {}): Guard {
   const now = options.now ?? Date.now;
   const capabilities = options.capabilities ?? caps;
-  const flash = options.flash ?? noFlash;
+  const flash = options.flash;
 
   /** `null` until this worker has read the settings. */
   let loading: Promise<Loaded> | null = null;
@@ -274,7 +275,7 @@ export function registerGuard(options: GuardOptions = {}): Guard {
   let flashing: Promise<void> | null = null;
 
   /** How a listener hands its work over: in order, and never unhandled. */
-  function handle(action: () => Promise<boolean>): void {
+  function handle(action: () => Promise<boolean | void>): void {
     void run(action)
       .then((closed) => {
         if (closed) startFlash();
@@ -282,16 +283,8 @@ export function registerGuard(options: GuardOptions = {}): Guard {
       .catch(failed);
   }
 
-  /**
-   * PLAN.md §8.5's flash, started after the queued step and not inside it.
-   *
-   * It lasts 1.5 s. Awaiting it in the queue would hold the next event up for thirty times
-   * the 50 ms §11 allows, and would turn twenty closes into half a minute of flashing one
-   * after another — so a flash already running is left to finish instead. `settled()` still
-   * waits for it, which is what keeps the worker alive until the colour is back.
-   */
   function startFlash(): void {
-    if (flashing !== null) return;
+    if (flashing !== null || flash === undefined) return;
     flashing = flash()
       .catch(failed)
       .then(() => {
@@ -509,8 +502,14 @@ export function registerGuard(options: GuardOptions = {}): Guard {
     current: GuardIndex,
     at: number,
   ): Promise<boolean> {
-    const target = await reread(resolution.closeTabId, trigger, current);
-    const keep = await reread(resolution.keepTabId, trigger, current);
+    const reread = async (tabId: number): Promise<TabInfo | null> => {
+      if (tabId === trigger.id) return trigger;
+      const tab = await getTab(tabId);
+      if (tab === null) current.drop(tabId);
+      return tab;
+    };
+    const target = await reread(resolution.closeTabId);
+    const keep = await reread(resolution.keepTabId);
     if (target === null || keep === null) return false;
 
     const [entry] = await closeTabs([target], at, {
@@ -528,18 +527,6 @@ export function registerGuard(options: GuardOptions = {}): Guard {
 
     await afterClose(resolution, target, keep, current);
     return true;
-  }
-
-  /** The tab as it is now, or `null` if it is gone. The trigger was read this step already. */
-  async function reread(
-    tabId: number,
-    trigger: TabInfo,
-    current: GuardIndex,
-  ): Promise<TabInfo | null> {
-    if (tabId === trigger.id) return trigger;
-    const tab = await getTab(tabId);
-    if (tab === null) current.drop(tabId);
-    return tab;
   }
 
   /**
@@ -575,7 +562,7 @@ export function registerGuard(options: GuardOptions = {}): Guard {
     }
 
     if (resolution.after !== 'none' || closed.active) {
-      await activate(kept);
+      await attempt(() => activateTab(kept.id, kept.windowId));
       kept = { ...kept, active: true };
     }
 
@@ -655,7 +642,9 @@ export function registerGuard(options: GuardOptions = {}): Guard {
       capabilities,
     });
     for (const target of targets) current.drop(target.id);
-    if (keptToActivate !== undefined) await activate(keptToActivate);
+    if (keptToActivate !== undefined) {
+      await attempt(() => activateTab(keptToActivate.id, keptToActivate.windowId));
+    }
     // §8.7: "undo goes through the icon menu", which reopens one tab — the last one closed.
     // Everything else stays reachable from the panel's "Annulla" and the Archive view.
     const last = entries.at(-1);
@@ -730,10 +719,7 @@ export function registerGuard(options: GuardOptions = {}): Guard {
   // Firefox keeps the id and never fires this.
   browser.tabs.onReplaced?.addListener((addedTabId: number, removedTabId: number) => {
     handle(async () => {
-      // Only when this worker has an index: without one there is nothing to correct, and
-      // the rebuild the next event does learns the new id from the browser itself.
       index?.rename(removedTabId, addedTabId);
-      return false;
     });
   });
 
@@ -741,7 +727,6 @@ export function registerGuard(options: GuardOptions = {}): Guard {
   browser.tabs.onRemoved.addListener((tabId: number) => {
     handle(async () => {
       index?.drop(tabId);
-      return false;
     });
   });
 
@@ -751,22 +736,14 @@ export function registerGuard(options: GuardOptions = {}): Guard {
   browser.runtime.onStartup.addListener(() => {
     const at = now();
     handle(async () => {
-      // New tab ids, and a `storage.session` the browser has just cleared: everything this
-      // worker believes is from before the restart.
       invalidate();
       await startGuardGrace(at + STARTUP_GRACE_MS);
-      return false;
     });
   });
 
   browser.alarms.onAlarm.addListener((alarm: { name: string }) => {
     if (alarm.name !== RESUME_ALARM) return;
-    // Through the queue, so that the end of the pause cannot land halfway through an event
-    // that read `pausedUntil` a moment ago.
-    handle(async () => {
-      await resume();
-      return false;
-    });
+    handle(resume);
   });
 
   // §8.3: the whitelist is recompiled only on a change, and a change of mode must take
@@ -783,20 +760,6 @@ export function registerGuard(options: GuardOptions = {}): Guard {
     invalidate,
     settled,
   };
-}
-
-/** "Attivala" (PLAN.md §8.4.4). A tab that went while we were acting is not an error (§8.6). */
-async function activate(tab: TabInfo): Promise<void> {
-  try {
-    await activateTab(tab.id, tab.windowId);
-  } catch {
-    // Gone. The close it followed still stands, and that was the point.
-  }
-}
-
-/** A guard registered without a badge: §8.5's flash is the badge's, and it may not be there. */
-function noFlash(): Promise<void> {
-  return Promise.resolve();
 }
 
 const failed = backgroundError('guard');

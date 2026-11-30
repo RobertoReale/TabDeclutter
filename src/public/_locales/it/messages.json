@@ -707,6 +707,22 @@
     "message": "Mostra sull'icona in alto il numero di schede da ripulire",
     "description": "Settings checkbox: whether the toolbar icon carries the count of tabs worth reviewing."
   },
+  "settingsSkipBackgroundOpened": {
+    "message": "Non spostare le schede aperte in background (Ctrl+clic)",
+    "description": "Settings checkbox: keep tabs opened in the background from a link (Ctrl+click, Cmd+click, middle-click, or Open link in new tab) out of automatic and manual organization."
+  },
+  "settingsSkipBackgroundOpenedHint": {
+    "message": "Le schede aperte da un link in background (Ctrl+clic, Cmd+clic, clic centrale o «Apri link in un'altra scheda») restano dove sono e non vengono riorganizzate né dal Pilota automatico né da Organizza per tutta la sessione.",
+    "description": "Explanation under the 'Don't move tabs opened in the background (Ctrl+click)' checkbox."
+  },
+  "settingsSkipManuallyMoved": {
+    "message": "Non spostare le schede riposizionate manualmente",
+    "description": "Settings checkbox: keep tabs that the user manually dragged to another position or window out of automatic and manual organization."
+  },
+  "settingsSkipManuallyMovedHint": {
+    "message": "Quando trascini a mano una scheda in un'altra posizione o finestra insieme ad altre, TabDeclutter la lascia dov'è per tutta la sessione.",
+    "description": "Explanation under the 'Don't move tabs I rearranged manually' checkbox."
+  },
   "settingsUseAi": {
     "message": "Usa l'AI integrata nel dispositivo (opzionale)",
     "description": "Settings checkbox: whether the browser's own on-device model may be used to name the groups."

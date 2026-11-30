@@ -46,19 +46,6 @@ export function duplicateOptions(settings: Pick<Settings, 'match' | 'guard'>): D
   };
 }
 
-/** The two schemes that count as one, longest first so the prefixes cannot overlap. */
-const HTTP_SCHEMES = ['https://', 'http://'] as const;
-
-/** Stands in for both of them in a key. Not a scheme, and not meant to be read back. */
-const EITHER_HTTP_SCHEME = 'http(s)://';
-
-/**
- * Joins the container id to the rest of the key. A NUL cannot occur in a URL and no
- * browser puts one in a `cookieStoreId`, so no other pair of the two can spell the same
- * key.
- */
-const SEPARATOR = '\u0000';
-
 /**
  * The identity of the page a tab is showing: two tabs are duplicates when, and only
  * when, this returns the same string for both.
@@ -79,19 +66,11 @@ export function duplicateKey(
   // already dropped the one that is the scheme's own default. So `http://x:443` and
   // `https://x:443` remain two keys — they really are two endpoints, and neither is the
   // ordinary form of the other.
-  if (options.treatHttpAsHttps ?? true) {
-    for (const scheme of HTTP_SCHEMES) {
-      if (key.startsWith(scheme)) {
-        key = EITHER_HTTP_SCHEME + key.slice(scheme.length);
-        break;
-      }
-    }
-  }
+  if (options.treatHttpAsHttps ?? true) key = key.replace(/^https?:\/\//, 'http(s)://');
 
-  if ((options.containersAreSeparate ?? true) && cookieStoreId !== undefined) {
-    return `${cookieStoreId}${SEPARATOR}${key}`;
-  }
-  return key;
+  return (options.containersAreSeparate ?? true) && cookieStoreId !== undefined
+    ? `${cookieStoreId}\u0000${key}`
+    : key;
 }
 
 /**
@@ -173,15 +152,12 @@ export interface KeepContext {
 
 /** Negative keeps `a`: `true` wins, and two alike cannot be told apart. */
 function preferring(a: boolean, b: boolean): number {
-  if (a === b) return 0;
-  return a ? -1 : 1;
+  return a === b ? 0 : a ? -1 : 1;
 }
 
 /** Negative keeps `a`: the smaller value wins unless the rule is reversed. */
 function ordering(a: number, b: number, reversed: boolean): number {
-  if (a === b) return 0;
-  const smallerFirst = a < b ? -1 : 1;
-  return reversed ? -smallerFirst : smallerFirst;
+  return a === b ? 0 : (a < b ? -1 : 1) * (reversed ? -1 : 1);
 }
 
 function isNavigatedActive(tab: TabInfo, ctx: KeepContext): boolean {
@@ -193,60 +169,24 @@ function isHttps(tab: TabInfo): boolean {
 }
 
 /**
- * PLAN.md §8.4.3, in order. Each returns a comparator result, or 0 for "this rule does
- * not tell them apart" — which is also what a rule the user switched off returns, so the
- * next one decides.
- */
-const KEEP_RULES: readonly ((a: TabInfo, b: TabInfo, ctx: KeepContext) => number)[] = [
-  // 1. The pinned tab. The user put it there.
-  (a, b, ctx) => (ctx.settings.keepPinned ? preferring(a.pinned, b.pinned) : 0),
-
-  // 2. The active tab that was navigated to this URL (see `navigatedTabIds`).
-  (a, b, ctx) =>
-    ctx.settings.keepActive ? preferring(isNavigatedActive(a, ctx), isNavigatedActive(b, ctx)) : 0,
-
-  // 3. The secure one. Two tabs of one set can only ever differ by `http` vs `https`,
-  // since that is the one scheme difference `duplicateKey` erases.
-  (a, b, ctx) => (ctx.settings.preferHttps ? preferring(isHttps(a), isHttps(b)) : 0),
-
-  // 4. Age. "Più vecchia ricaricata" keeps the same tab as "Più vecchia"; the reload of
-  // the kept tab is an action, and belongs to the guard.
-  (a, b, ctx) => {
-    const ageA = ctx.createdAt?.[a.id];
-    const ageB = ctx.createdAt?.[b.id];
-    if (ageA === undefined || ageB === undefined) return 0;
-    return ordering(ageA, ageB, ctx.settings.keep === 'newest');
-  },
-
-  // 5. The window in front, and only when the search spanned the others (PLAN.md §8.3).
-  (a, b, ctx) => {
-    if (!ctx.settings.preferActiveWindow || ctx.settings.scope !== 'all-windows') return 0;
-    const focused = ctx.focusedWindowId;
-    if (focused === undefined) return 0;
-    return preferring(a.windowId === focused, b.windowId === focused);
-  },
-
-  // 6. Not in §8.4.3: the last word, so that two tabs nothing else separates are not
-  // decided by the order the events happened to arrive in (PLAN.md §8.2 fires the guard
-  // on several of them). A tab id grows with time, so this agrees with the age rule
-  // whenever the tracker has no record to compare; see docs/DECISIONS.md.
-  (a, b, ctx) => ordering(a.id, b.id, ctx.settings.keep === 'newest'),
-];
-
-/**
- * Which of two duplicates to keep: negative keeps `a`, positive keeps `b`, 0 only when
- * they are the same tab. A total order, so it can be used to sort a set.
- *
- * The first rule of PLAN.md §8.4.3 that tells them apart wins, and a rule the settings
- * switch off never tells anything apart. Exported whole, because the guard compares the
- * tab that triggered it against the best candidate with exactly these rules (§8.4.2).
+ * Which of two duplicates to keep (PLAN.md §8.4.3): negative keeps `a`, positive keeps `b`,
+ * 0 only when they are the same tab. A total order, so it can be used to sort a set.
  */
 export function compareKeepPriority(a: TabInfo, b: TabInfo, ctx: KeepContext): number {
-  for (const rule of KEEP_RULES) {
-    const result = rule(a, b, ctx);
-    if (result !== 0) return result;
-  }
-  return 0;
+  const s = ctx.settings;
+  const rev = s.keep === 'newest';
+  const ageA = ctx.createdAt?.[a.id];
+  const ageB = ctx.createdAt?.[b.id];
+  return (
+    (s.keepPinned ? preferring(a.pinned, b.pinned) : 0) ||
+    (s.keepActive ? preferring(isNavigatedActive(a, ctx), isNavigatedActive(b, ctx)) : 0) ||
+    (s.preferHttps ? preferring(isHttps(a), isHttps(b)) : 0) ||
+    (ageA !== undefined && ageB !== undefined ? ordering(ageA, ageB, rev) : 0) ||
+    (s.preferActiveWindow && s.scope === 'all-windows' && ctx.focusedWindowId !== undefined
+      ? preferring(a.windowId === ctx.focusedWindowId, b.windowId === ctx.focusedWindowId)
+      : 0) ||
+    ordering(a.id, b.id, rev)
+  );
 }
 
 /**

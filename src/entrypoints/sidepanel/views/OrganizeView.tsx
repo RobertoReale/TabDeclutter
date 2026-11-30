@@ -75,6 +75,7 @@ import {
   focusedWindowYouTubeTabs,
   isAiAutoCoolingDown,
   lastAutoWindowAiSignature,
+  loadExcludedOrganizeTabIds,
   loadSavedAiProposal,
   loadSavedYouTubeDurations,
   mode,
@@ -217,6 +218,12 @@ export function OrganizeView({ language }: { language: string }) {
       })
       .catch(report);
   }
+
+  // Hydrate and watch background-opened (Ctrl+click) and manually moved tab IDs so previews stay live.
+  useEffect(() => {
+    if (!ready) return;
+    void loadExcludedOrganizeTabIds();
+  }, [ready]);
 
   // Hydrate any cached session AI proposal when viewing the window-organization mode so
   // the overview and auto-AI refresh accurately reflect background state.

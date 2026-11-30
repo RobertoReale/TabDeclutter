@@ -117,6 +117,22 @@ function MainSettings({ language }: { language: string }) {
             setSetting('autoOrganize', value);
           }}
         />
+        <CheckField
+          label="settingsSkipBackgroundOpened"
+          hint="settingsSkipBackgroundOpenedHint"
+          value={current.skipBackgroundOpenedTabs}
+          onPick={(value) => {
+            setSetting('skipBackgroundOpenedTabs', value);
+          }}
+        />
+        <CheckField
+          label="settingsSkipManuallyMoved"
+          hint="settingsSkipManuallyMovedHint"
+          value={current.skipManuallyMovedTabs}
+          onPick={(value) => {
+            setSetting('skipManuallyMovedTabs', value);
+          }}
+        />
       </div>
 
       <div class="td-settings-card">

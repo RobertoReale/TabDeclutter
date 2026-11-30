@@ -205,7 +205,10 @@ function sharesWord(left: ReadonlySet<string>, right: ReadonlySet<string>): bool
  * them cleanly. Leaves homogeneous clusters (e.g. 18 Lorenzo Vargas tabs) and focused groups
  * untouched.
  */
-function tabWordSets(members: readonly number[], byId: ReadonlyMap<number, TabInfo>): Set<string>[] {
+function tabWordSets(
+  members: readonly number[],
+  byId: ReadonlyMap<number, TabInfo>,
+): Set<string>[] {
   return members.map((id) => {
     const tab = byId.get(id)!;
     return new Set(wordTokens(stripSiteSuffix(tab.title, tab.url)));
@@ -314,7 +317,9 @@ function extractNamedGroups(
   return out;
 }
 
-function decodeRawGroups(answer: string): { readonly groups: readonly unknown[]; readonly truncated: boolean } | null {
+function decodeRawGroups(
+  answer: string,
+): { readonly groups: readonly unknown[]; readonly truncated: boolean } | null {
   const decoded = parseModelJson(answer);
   if (!decoded.ok || decoded.value === null || typeof decoded.value !== 'object') return null;
   const groups = (decoded.value as { groups?: unknown }).groups;
@@ -522,7 +527,9 @@ export function applyIncrementalAiAnswer(
   if (decoded === null) return { ok: false };
 
   const validCompact = new Map<number, number>(
-    newTabs.flatMap((tab, index) => (realNewIds[index] === undefined ? [] : [[tab.id, realNewIds[index]!]])),
+    newTabs.flatMap((tab, index) =>
+      realNewIds[index] === undefined ? [] : [[tab.id, realNewIds[index]!]],
+    ),
   );
   const merged = existingGroups.map((group) => ({
     ...group,
@@ -534,7 +541,8 @@ export function applyIncrementalAiAnswer(
   for (const { title, tabIds } of extractNamedGroups(decoded.groups, options.maxNameLength)) {
     const realIds: number[] = [];
     for (const id of tabIds) {
-      const realId = typeof id === 'number' && Number.isInteger(id) ? validCompact.get(id) : undefined;
+      const realId =
+        typeof id === 'number' && Number.isInteger(id) ? validCompact.get(id) : undefined;
       if (realId !== undefined && !taken.has(realId)) realIds.push(realId);
     }
     if (realIds.length === 0) continue;
@@ -612,7 +620,14 @@ export function assembleAiProposal(
 
     merged.forEach((group, rank) => {
       if (rank >= maxGroups) rest.push(...group.tabIds);
-      else groups.push({ key: group.key, title: group.title, color: colorOf(group.key), windowId, tabIds: group.tabIds });
+      else
+        groups.push({
+          key: group.key,
+          title: group.title,
+          color: colorOf(group.key),
+          windowId,
+          tabIds: group.tabIds,
+        });
     });
   }
 

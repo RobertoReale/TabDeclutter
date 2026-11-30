@@ -152,10 +152,9 @@ export function registerBadge(options: BadgeOptions = {}): Badge {
   const schedule = createDebouncer(debounceMs, trigger);
 
   async function flash(): Promise<void> {
-    // Nothing to flash when the user turned the badge off: §8.5's signal is the badge.
     if (!(await readSettings()).showBadge) return;
     await paint(FLASH_COLOUR);
-    await wait(flashMs);
+    await new Promise<void>((resolve) => setTimeout(resolve, flashMs));
     await paint(NEUTRAL_COLOUR);
   }
 
@@ -171,7 +170,8 @@ export function registerBadge(options: BadgeOptions = {}): Badge {
     event?.addListener(schedule);
   }
   browser.tabs.onUpdated.addListener((_tabId: number, change?: object) => {
-    if (isScoringTabUpdate(change as Record<string, unknown> | undefined)) schedule();
+    const keys = change === undefined ? [] : Object.keys(change);
+    if (keys.length === 0 || keys.some((key) => !IGNORED_TAB_UPDATE_KEYS.has(key))) schedule();
   });
 
   watchLocalKeys(WATCHED_ITEMS, schedule);
@@ -188,30 +188,16 @@ export function registerBadge(options: BadgeOptions = {}): Badge {
   return { refresh, flash };
 }
 
-/**
- * The badge's colours. Set together and on every refresh rather than once at install:
- * the service worker is the only place that knows them, and re-asserting them is what
- * makes a flash interrupted by the worker's death repair itself.
- *
- * `setBadgeTextColor` is missing from older Chrome, where the browser picks the text
- * colour itself, so it is optional and its absence is not a failure.
- */
 async function paint(colour: string): Promise<void> {
-  const action = api().action;
+  const { action } = api();
   await action.setBadgeBackgroundColor({ color: colour });
   await action.setBadgeTextColor?.({ color: TEXT_COLOUR });
 }
 
-function wait(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/** The pieces of the extension API this module cannot name through WXT's types. */
 interface BadgeApi {
   readonly action: {
     setBadgeText(details: { text: string }): Promise<void>;
     setBadgeBackgroundColor(details: { color: string }): Promise<void>;
-    /** Chrome 110 and Firefox. Absent elsewhere. */
     setBadgeTextColor?(details: { color: string }): Promise<void>;
   };
 }
@@ -225,11 +211,5 @@ const IGNORED_TAB_UPDATE_KEYS: ReadonlySet<string> = new Set([
   'mutedInfo',
   'autoDiscardable',
 ]);
-
-function isScoringTabUpdate(change: Record<string, unknown> | undefined): boolean {
-  if (change === undefined) return true;
-  const keys = Object.keys(change);
-  return keys.length === 0 || keys.some((key) => !IGNORED_TAB_UPDATE_KEYS.has(key));
-}
 
 const failed = backgroundError('badge');

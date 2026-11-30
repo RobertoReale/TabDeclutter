@@ -43,25 +43,13 @@ export interface Commands {
  */
 export function registerCommands(options: CommandsOptions): Commands {
   const { guard } = options;
-  const api = options.api ?? commandsApi();
+  const api = options.api ?? (browser as unknown as { commands?: CommandsApi }).commands;
 
   async function received(name: string): Promise<void> {
-    switch (name) {
-      case CLOSE_ALL_DUPLICATES:
-        await guard.closeAllDuplicates();
-        return;
-      case TOGGLE_DUPLICATE_GUARD:
-        await guard.toggle();
-        return;
-      // `_execute_action` and the rest never get here, and a command from a future release
-      // the user still has a key bound to would.
-      default:
-        return;
-    }
+    if (name === CLOSE_ALL_DUPLICATES) await guard.closeAllDuplicates();
+    else if (name === TOGGLE_DUPLICATE_GUARD) await guard.toggle();
   }
 
-  // A profile with no `commands` API keeps the rest of the extension: two shortcuts nobody
-  // can press are not worth taking the background script down for.
   if (api === undefined) {
     console.error('TabDeclutter: commands', new Error('no commands API'));
     return { received };
@@ -72,14 +60,6 @@ export function registerCommands(options: CommandsOptions): Commands {
   });
 
   return { received };
-}
-
-/**
- * WXT's `browser`, narrowed to what this module uses, or `undefined` where the namespace is
- * missing — a top-level `undefined.onCommand` takes the whole background script down.
- */
-function commandsApi(): CommandsApi | undefined {
-  return (browser as unknown as { commands?: CommandsApi | undefined }).commands;
 }
 
 const failed = backgroundError('commands');

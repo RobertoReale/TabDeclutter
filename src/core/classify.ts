@@ -53,19 +53,17 @@ export interface ClassifiableTab {
   readonly title?: string;
 }
 
-/** Lower-case, no query, no fragment, no trailing slash. */
-export function canonicalUrl(url: string): string {
-  const lower = url.trim().toLowerCase();
-  const cut = lower.search(/[?#]/);
-  let out = cut === -1 ? lower : lower.slice(0, cut);
+function trimTrailingSlashes(text: string): string {
+  let out = text;
   while (out.length > 1 && out.endsWith('/')) out = out.slice(0, -1);
   return out;
 }
 
-/** The scheme of a URL, with its colon, or `''` when the string has none. */
-function scheme(url: string): string {
-  const match = /^[a-z][a-z0-9+.-]*:/i.exec(url.trim());
-  return match === null ? '' : match[0].toLowerCase();
+/** Lower-case, no query, no fragment, no trailing slash. */
+export function canonicalUrl(url: string): string {
+  const lower = url.trim().toLowerCase();
+  const cut = lower.search(/[?#]/);
+  return trimTrailingSlashes(cut === -1 ? lower : lower.slice(0, cut));
 }
 
 /** A new tab, an empty tab, or a tab whose URL we were not given (PLAN.md §6.3). */
@@ -80,7 +78,7 @@ export function isBlankUrl(url: string): boolean {
  * borrow the protection.
  */
 export function isOwnPage(url: string, ownOrigin?: string): boolean {
-  if (ownOrigin === undefined || ownOrigin.trim() === '') return false;
+  if (!ownOrigin?.trim()) return false;
   const base = canonicalUrl(ownOrigin);
   const candidate = canonicalUrl(url);
   return candidate === base || candidate.startsWith(`${base}/`);
@@ -100,15 +98,8 @@ function matchesHostPattern(pattern: string, host: string, domainOf: () => strin
 
 /** Lazy per-tab eTLD+1 cache so multi-pattern host checks pay one PSL lookup instead of many. */
 function cachedDomainOf(host: string): () => string | null {
-  let computed = false;
-  let value: string | null = null;
-  return () => {
-    if (!computed) {
-      computed = true;
-      value = registrableDomain(host);
-    }
-    return value;
-  };
+  let value: string | null | undefined;
+  return () => (value === undefined ? (value = registrableDomain(host)) : value);
 }
 
 /** `prefix` against a path, by whole segments: `/s` matches `/s/x`, never `/sport`. */
@@ -116,55 +107,34 @@ function isPathUnder(path: string, prefix: string): boolean {
   return path === prefix || path.startsWith(`${prefix}/`);
 }
 
-/**
- * Lower-case, trailing slashes removed: `/Search/` and `/search` are one path. A URL
- * with an authority always has at least `/`, so there is no empty case to invent.
- */
-function normalizePath(pathname: string): string {
-  let path = pathname.toLowerCase();
-  while (path.length > 1 && path.endsWith('/')) path = path.slice(0, -1);
-  return path;
-}
-
-/**
- * The path with every run of non-alphanumeric characters turned into a single `-`, and
- * one `-` added at each end, so a token can be looked for between boundaries.
- */
-function tokenizePath(pathname: string): string {
-  const tokens = pathname
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  return `-${tokens}-`;
-}
-
 function isAuthParsed(parsed: URL, domainOf: () => string | null): boolean {
   if (AUTH_HOSTS.some((pattern) => matchesHostPattern(pattern, parsed.hostname, domainOf))) {
     return true;
   }
-  const tokens = tokenizePath(parsed.pathname);
+  const tokens = `-${parsed.pathname
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')}-`;
   return AUTH_PATH_TOKENS.some((token) => tokens.includes(`-${token}-`));
 }
 
 /** A sign-in, sign-out or redirection page (PLAN.md §6.3 "auth"). */
 export function isAuthUrl(url: string): boolean {
   const parsed = parseUrl(url);
-  if (parsed === null) return false;
-  return isAuthParsed(parsed, cachedDomainOf(parsed.hostname));
+  return parsed !== null && isAuthParsed(parsed, cachedDomainOf(parsed.hostname));
 }
 
 /** A list of results, on a search engine or inside a known site (PLAN.md §6.3). */
 function isSearchUrl(parsed: URL, domainOf: () => string | null): boolean {
   const host = parsed.hostname;
-  const path = normalizePath(parsed.pathname);
+  const path = trimTrailingSlashes(parsed.pathname.toLowerCase());
 
-  if (SEARCH_ENGINE_HOSTS.some((pattern) => matchesHostPattern(pattern, host, domainOf))) {
-    if (SEARCH_ENGINE_PATHS.some((prefix) => isPathUnder(path, prefix))) return true;
-    // On the root path only: an engine that is also something else puts that something
-    // else under a path of its own, and its query parameter is not a search there.
-    if (path === '/' && SEARCH_QUERY_PARAMS.some((name) => parsed.searchParams.has(name))) {
-      return true;
-    }
+  if (
+    SEARCH_ENGINE_HOSTS.some((pattern) => matchesHostPattern(pattern, host, domainOf)) &&
+    (SEARCH_ENGINE_PATHS.some((prefix) => isPathUnder(path, prefix)) ||
+      (path === '/' && SEARCH_QUERY_PARAMS.some((name) => parsed.searchParams.has(name))))
+  ) {
+    return true;
   }
 
   return SITE_SEARCH_RULES.some(
@@ -172,19 +142,6 @@ function isSearchUrl(parsed: URL, domainOf: () => string | null): boolean {
       rule.hosts.some((pattern) => matchesHostPattern(pattern, host, domainOf)) &&
       rule.paths.some((prefix) => isPathUnder(path, prefix)),
   );
-}
-
-/** The extension of the last path segment, with its dot, or `''`. */
-function fileExtension(pathname: string): string {
-  const last = pathname.slice(pathname.lastIndexOf('/') + 1).toLowerCase();
-  const dot = last.lastIndexOf('.');
-  // `dot === 0` is a dotfile (`/.htaccess`), which is a name and not an extension.
-  return dot <= 0 ? '' : last.slice(dot);
-}
-
-/** A file the browser is showing on its own: an image, a PDF, a video. */
-function isMediaUrl(parsed: URL): boolean {
-  return MEDIA_EXTENSIONS.includes(fileExtension(parsed.pathname));
 }
 
 /**
@@ -197,19 +154,7 @@ export function looksLikeErrorTitle(title: string): boolean {
 }
 
 /**
- * The class of the page a tab is showing.
- *
- * The order of the rules is the answer to the pages that are two things at once, and it
- * goes from the most certain evidence to the least:
- *
- * 1. `blank`, `own`, `browser-internal`, `file` — the URL alone says what the page is;
- * 2. `media` — an extension in the path;
- * 3. `auth` before `search`, so a sign-in page on a search engine stays a sign-in page
- *    (the auth rules read the path and the host, never the query, so a search *for* the
- *    word "login" is unaffected);
- * 4. `error` last, because it rests on a title we only pattern-match, and a real search
- *    or auth page whose title happens to look like an error is better called by its URL;
- * 5. `content` — everything else, which is most of the web.
+ * The class of the page a tab is showing (PLAN.md §6.3).
  */
 export function classify(tab: ClassifiableTab, context: ClassifyContext = {}): PageType {
   const { url } = tab;
@@ -217,16 +162,17 @@ export function classify(tab: ClassifiableTab, context: ClassifyContext = {}): P
   if (isBlankUrl(url)) return 'blank';
   if (isOwnPage(url, context.ownOrigin)) return 'own';
 
-  const protocol = scheme(url);
+  const protocol = (/^[a-z][a-z0-9+.-]*:/i.exec(url.trim())?.[0] ?? '').toLowerCase();
   if (INTERNAL_SCHEMES.includes(protocol)) return 'browser-internal';
   if (protocol === 'file:') return 'file';
 
   const parsed = parseUrl(url);
-  // Not a URL the platform could have loaded (an empty-ish string is already `blank`):
-  // there is nothing to read, and a class we cannot justify would only mislead.
   if (parsed === null) return 'content';
 
-  if (isMediaUrl(parsed)) return 'media';
+  const last = parsed.pathname.slice(parsed.pathname.lastIndexOf('/') + 1).toLowerCase();
+  const dot = last.lastIndexOf('.');
+  if (dot > 0 && MEDIA_EXTENSIONS.includes(last.slice(dot))) return 'media';
+
   const domainOf = cachedDomainOf(parsed.hostname);
   if (isAuthParsed(parsed, domainOf)) return 'auth';
   if (isSearchUrl(parsed, domainOf)) return 'search';

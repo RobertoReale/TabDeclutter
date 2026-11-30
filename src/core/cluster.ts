@@ -231,12 +231,7 @@ const PATH_NOISE: ReadonlySet<string> = new Set(
 
 /** Strips diacritics only when non-ASCII characters appear, so ASCII words stay zero-cost. */
 export function foldAccents(word: string): string {
-  for (let i = 0; i < word.length; i += 1) {
-    if (word.charCodeAt(i) > 127) {
-      return word.normalize('NFD').replace(/\p{Mn}+/gu, '');
-    }
-  }
-  return word;
+  return /[^\0-\x7f]/.test(word) ? word.normalize('NFD').replace(/\p{Mn}+/gu, '') : word;
 }
 
 /**
@@ -456,48 +451,32 @@ function stripSiteSuffixWith(
   if (forms.size === 0) return out;
 
   for (;;) {
-    const cut = lastSeparator(out);
-    if (cut === null) break;
-    const tail = out.slice(cut.at + cut.separator.length);
-    if (!forms.has(simplify(tail))) break;
-    out = out.slice(0, cut.at).trim();
+    let bestAt = -1;
+    let bestLen = 0;
+    for (const separator of TITLE_SEPARATORS) {
+      const at = out.lastIndexOf(separator);
+      if (at > 0 && at > bestAt) {
+        bestAt = at;
+        bestLen = separator.length;
+      }
+    }
+    if (bestAt < 0 || !forms.has(simplify(out.slice(bestAt + bestLen)))) break;
+    out = out.slice(0, bestAt).trim();
   }
 
   // Also drop a leading `"Site: "` prefix (e.g. `"Amazon.it: monitor 27 pollici"`) when
   // followed by a real title, so store prefixes do not falsely merge unrelated products.
   const colon = out.indexOf(': ');
-  if (colon > 0 && colon < out.length - 2) {
-    const head = out.slice(0, colon);
-    if (forms.has(simplify(head))) {
-      const rest = out.slice(colon + 2).trim();
-      if (rest !== '') out = rest;
-    }
+  if (colon > 0 && colon < out.length - 2 && forms.has(simplify(out.slice(0, colon)))) {
+    const rest = out.slice(colon + 2).trim();
+    if (rest !== '') out = rest;
   }
 
   return out;
 }
 
-/**
- * The title without the site's own name at the end (PLAN.md §7.2.1): " - YouTube",
- * " | Medium", " · GitHub".
- *
- * The tail after the last separator is dropped when, ignoring case and punctuation, it is
- * one of the ways this site spells itself — its readable name, its domain, its label or
- * its host. Repeated, because a site can add two ("Issue #1 · user/repo · GitHub"), and
- * it never empties the title: `lastSeparator` only answers past the first character of an
- * already trimmed title, so what is kept always starts with that character.
- */
 export function stripSiteSuffix(title: string, url: string): string {
   return stripSiteSuffixWith(title, parseTabUrl(url));
-}
-
-function lastSeparator(title: string): { at: number; separator: string } | null {
-  let best: { at: number; separator: string } | null = null;
-  for (const separator of TITLE_SEPARATORS) {
-    const at = title.lastIndexOf(separator);
-    if (at > 0 && (best === null || at > best.at)) best = { at, separator };
-  }
-  return best;
 }
 
 function collectTokens(text: string, isPath: boolean, minLength: number, into: string[]): void {
@@ -529,13 +508,12 @@ export function tokenize(
   return tokens;
 }
 
-/** A tab is a candidate for a group unless it is hidden or an option leaves it out. */
 function isEligible(tab: TabInfo, options: Required<ClusterOptions>): boolean {
-  // Not a policy but a fact: a hidden tab is not on screen at all (PLAN.md §5.5).
-  if (tab.hidden) return false;
-  if (tab.pinned && !options.includePinned) return false;
-  if (tab.groupId !== NO_GROUP_ID && !options.includeGrouped) return false;
-  return true;
+  return (
+    !tab.hidden &&
+    (!tab.pinned || options.includePinned) &&
+    (tab.groupId === NO_GROUP_ID || options.includeGrouped)
+  );
 }
 
 function resolve(options: ClusterOptions): Required<ClusterOptions> {
@@ -622,8 +600,7 @@ function compareBuckets(
   a: { readonly tabIds: readonly number[]; readonly firstAt: number },
   b: { readonly tabIds: readonly number[]; readonly firstAt: number },
 ): number {
-  if (a.tabIds.length !== b.tabIds.length) return b.tabIds.length - a.tabIds.length;
-  return a.firstAt - b.firstAt;
+  return b.tabIds.length - a.tabIds.length || a.firstAt - b.firstAt;
 }
 
 function siteBuckets(
@@ -697,26 +674,18 @@ interface Vectors {
   readonly surfacePairs: readonly (readonly (readonly [string, string])[])[];
 }
 
-/** Whether two stems differ by one edit (substitution, insertion, deletion, or adjacent swap). */
 function isEditDistanceOne(a: string, b: string): boolean {
   const diff = a.length - b.length;
   if (diff < -1 || diff > 1 || a[0] !== b[0]) return false;
   let i = 0;
-  let j = 0;
-  while (i < a.length && j < b.length && a[i] === b[j]) {
-    i += 1;
-    j += 1;
-  }
+  while (i < a.length && i < b.length && a[i] === b[i]) i += 1;
   if (diff === 0) {
     return (
-      a.slice(i + 1) === b.slice(j + 1) ||
-      (i + 1 < a.length &&
-        a[i] === b[j + 1] &&
-        a[i + 1] === b[j] &&
-        a.slice(i + 2) === b.slice(j + 2))
+      a.slice(i + 1) === b.slice(i + 1) ||
+      (a[i] === b[i + 1] && a[i + 1] === b[i] && a.slice(i + 2) === b.slice(i + 2))
     );
   }
-  return diff > 0 ? a.slice(i + 1) === b.slice(j) : a.slice(i) === b.slice(j + 1);
+  return diff > 0 ? a.slice(i + 1) === b.slice(i) : a.slice(i) === b.slice(i + 1);
 }
 
 /**
@@ -902,14 +871,9 @@ function agglomerate(
       const row = i * count;
       for (let b = a + 2; b < list.length; b += 2) {
         const j = list[b] as number;
-        sim[row + j] = (sim[row + j] as number) + wi * (list[b + 1] as number);
+        const next = (sim[row + j] as number) + wi * (list[b + 1] as number);
+        sim[row + j] = sim[j * count + i] = next;
       }
-    }
-  }
-  for (let i = 0; i < count; i += 1) {
-    const row = i * count;
-    for (let j = i + 1; j < count; j += 1) {
-      sim[j * count + i] = sim[row + j] as number;
     }
   }
 
@@ -1291,13 +1255,9 @@ function hasContentToken(
   vectors: readonly Vector[],
   vocabulary: readonly string[],
 ): boolean {
-  for (const index of cluster) {
-    const vector = vectors[index] as Vector;
-    for (let at = 0; at < vector.ids.length; at += 1) {
-      if (!(vocabulary[vector.ids[at] as number] as string).startsWith(DOMAIN_PREFIX)) return true;
-    }
-  }
-  return false;
+  return cluster.some((i) =>
+    vectors[i]!.ids.some((id) => !vocabulary[id]!.startsWith(DOMAIN_PREFIX)),
+  );
 }
 
 interface TopicWindowResult {

@@ -131,6 +131,7 @@ export function planNativeTabGroups(
   clusters: readonly PlanCluster[],
   liveTabs: readonly TabInfo[],
   focusedWindowId?: number,
+  excludedTabIds?: ReadonlySet<number>,
 ): NativeGroupPlan {
   const byId = new Map<number, TabInfo>();
   const nativeGroupSize = new Map<number, number>();
@@ -158,7 +159,7 @@ export function planNativeTabGroups(
         skipped += 1;
         continue;
       }
-      if (tab.pinned) continue;
+      if (tab.pinned || excludedTabIds?.has(id)) continue;
       claimed.add(id);
       live.push(tab);
     }

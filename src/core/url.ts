@@ -62,22 +62,19 @@ export function parseUrl(url: string): URL | null {
 function asWebUrl(candidate: string): string | null {
   const trimmed = candidate.trim();
   const parsed = parseUrl(trimmed);
-  if (parsed === null) return null;
-  const protocol = parsed.protocol.toLowerCase();
-  if (protocol !== 'http:' && protocol !== 'https:') return null;
-  return parsed.hostname === '' ? null : trimmed;
+  return parsed !== null &&
+    (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+    parsed.hostname !== ''
+    ? trimmed
+    : null;
 }
 
 function extractFromParamString(raw: string): string | null {
   if (raw === '') return null;
-  // Unencoded `uri=https://…` / `url=https://…` (The Great / Marvellous Suspender places an
-  // unencoded `uri=` last in the fragment, where `URLSearchParams` would truncate at any `&`
-  // belonging to the wrapped page's own query string).
-  const unencoded = /(?:^|&)(?:uri|url)=(https?:\/\/.+)$/i.exec(raw);
-  if (unencoded?.[1] !== undefined) {
-    const tail = unencoded[1];
-    const cut = tail.search(SUSPENDER_NEXT_PARAM);
-    const candidate = asWebUrl(cut === -1 ? tail : tail.slice(0, cut));
+  const unencoded = /(?:^|&)(?:uri|url)=(https?:\/\/.+)$/i.exec(raw)?.[1];
+  if (unencoded !== undefined) {
+    const cut = unencoded.search(SUSPENDER_NEXT_PARAM);
+    const candidate = asWebUrl(cut === -1 ? unencoded : unencoded.slice(0, cut));
     if (candidate !== null) return candidate;
   }
   const params = new URLSearchParams(raw);
@@ -85,37 +82,26 @@ function extractFromParamString(raw: string): string | null {
   return value === null ? null : asWebUrl(value);
 }
 
-/**
- * Extracts the original web URL wrapped by tab-suspender extensions (e.g. Tiny Suspender's
- * `suspend.html?url=…`, The Great / Marvellous Suspender's `suspended.html#…&uri=…`, or
- * Tab Suspender's `park.html?url=…`).
- *
- * Returns `url` unchanged for normal web URLs, non-suspender extension pages (options, PDF /
- * Office viewers), or any wrapped payload that is not an `http:` / `https:` URL.
- */
 export function unwrapSuspendedUrl(url: string): string {
   let current = url.trim();
-  for (let depth = 0; depth < 2; depth += 1) {
-    // Fast-path normal web URLs (`http://`, `https://`, `about:`, etc.) without regex work
-    // unless the string begins with `c`/`C` or `m`/`M`.
+  let depth = 0;
+  for (; depth < 2; depth += 1) {
     const first = current.charCodeAt(0);
     if (
       (first !== 99 && first !== 67 && first !== 109 && first !== 77) ||
       !/^(?:chrome|moz)-extension:/i.test(current)
     ) {
-      return depth === 0 ? url : current;
+      break;
     }
     const parsed = parseUrl(current);
-    if (parsed === null || !SUSPENDER_PAGE.test(parsed.pathname)) {
-      return depth === 0 ? url : current;
-    }
-    const queryRaw = parsed.search.startsWith('?') ? parsed.search.slice(1) : '';
-    const hashRaw = parsed.hash.replace(/^#\??/, '');
-    const extracted = extractFromParamString(queryRaw) ?? extractFromParamString(hashRaw);
-    if (extracted === null) return depth === 0 ? url : current;
+    if (parsed === null || !SUSPENDER_PAGE.test(parsed.pathname)) break;
+    const extracted =
+      extractFromParamString(parsed.search.slice(1)) ??
+      extractFromParamString(parsed.hash.replace(/^#\??/, ''));
+    if (extracted === null) break;
     current = extracted;
   }
-  return current;
+  return depth === 0 ? url : current;
 }
 
 /** Whether `url` is wrapped by a tab-suspender extension (`unwrapSuspendedUrl` extracted a real web URL). */
@@ -154,15 +140,12 @@ export function normalizeUrl(url: string, options: MatchOptions = DEFAULT_MATCH_
   const authority = parsed.port === '' ? hostname : `${hostname}:${parsed.port}`;
   const prefix = hierarchical ? `${parsed.protocol}//${authority}` : parsed.protocol;
 
-  // "Ignore the path" compares scheme and host only. With no host there is nothing to
-  // compare, so the option is a no-op rather than a way of making every `about:` page
-  // the same page.
-  if (options.ignorePath && hierarchical) return finish(`${prefix}/`, options);
+  // "Ignore the path" compares scheme and host only.
+  const finish = (s: string): string => (options.ignoreCase ? s.toLowerCase() : s);
+  if (options.ignorePath && hierarchical) return finish(`${prefix}/`);
 
   let path = parsed.pathname;
   if (hierarchical) {
-    // Every trailing slash, not just the last one, so that normalizing an already
-    // normalized path cannot change it again.
     while (path.length > 1 && path.endsWith('/')) path = path.slice(0, -1);
     if (path === '') path = '/';
   }
@@ -171,27 +154,17 @@ export function normalizeUrl(url: string, options: MatchOptions = DEFAULT_MATCH_
   if (!options.ignoreAllParams && parsed.search !== '') {
     const params = new URLSearchParams(parsed.search);
     if (options.ignoreTrackingParams) {
-      for (const name of [...params.keys()]) {
-        if (isTrackingParam(name)) params.delete(name);
-      }
+      for (const name of [...params.keys()]) if (isTrackingParam(name)) params.delete(name);
     }
     params.sort();
     const query = params.toString();
     if (query !== '') search = `?${query}`;
   }
 
-  // A hash is noise (`#section`) unless it is the route of a single-page app, which is
-  // the whole address of the page (PLAN.md §6.2). Kept verbatim: a `?` inside the
-  // fragment belongs to the route, not to the URL's query, and the option that drops
-  // the query says nothing about it.
   const isSpaRoute = path === '/' && parsed.hash.startsWith('#/');
   const hash = options.ignoreHash && !isSpaRoute ? '' : parsed.hash;
 
-  return finish(`${prefix}${path}${search}${hash}`, options);
-}
-
-function finish(normalized: string, options: MatchOptions): string {
-  return options.ignoreCase ? normalized.toLowerCase() : normalized;
+  return finish(`${prefix}${path}${search}${hash}`);
 }
 
 /**

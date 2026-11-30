@@ -61,6 +61,7 @@ export interface Capabilities {
 
 export function detectCapabilities(env: CapabilityEnv): Capabilities {
   const api = env.extensionApi;
+  const contextType = api?.menus?.ContextType ?? api?.contextMenus?.ContextType;
   return {
     sidePanel: Boolean(env.chrome?.sidePanel),
     sidebarAction: Boolean(api?.sidebarAction),
@@ -70,13 +71,8 @@ export function detectCapabilities(env: CapabilityEnv): Capabilities {
     containers: Boolean(api?.contextualIdentities),
     sessionTabValues: typeof api?.sessions?.setTabValue === 'function',
     duplicateCommandDetection: env.targetBrowser === 'chrome',
-    tabContextMenu: hasTabContext(api?.menus?.ContextType ?? api?.contextMenus?.ContextType),
+    tabContextMenu: contextType !== undefined && 'TAB' in contextType,
   };
-}
-
-/** `ContextType.TAB` is Firefox's; Chrome's enum has no such member. */
-function hasTabContext(contextType: object | undefined): boolean {
-  return contextType !== undefined && 'TAB' in contextType;
 }
 
 /** Read off `globalThis`, so that a browser without it just gives `undefined`. */
@@ -84,20 +80,12 @@ interface GlobalsWithChrome {
   readonly chrome?: CapabilityEnv['chrome'];
 }
 
-/**
- * WXT's `browser`: Firefox's own namespace, and `chrome` on Chrome, which does
- * not define `browser` at all. Under the unit tests the auto-import does not
- * exist, hence the `typeof` guard.
- */
-function extensionApi(): ExtensionApiProbe | undefined {
-  return typeof browser === 'undefined' ? undefined : (browser as unknown as ExtensionApiProbe);
-}
-
 export function currentEnv(): CapabilityEnv {
   return {
     targetBrowser: import.meta.env.BROWSER,
     chrome: (globalThis as GlobalsWithChrome).chrome,
-    extensionApi: extensionApi(),
+    extensionApi:
+      typeof browser === 'undefined' ? undefined : (browser as unknown as ExtensionApiProbe),
     globals: globalThis,
   };
 }

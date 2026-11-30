@@ -629,6 +629,19 @@ describe('applyGroups', () => {
     expect(fake.calls).toEqual([]);
     expect(applyMessage(result)).toBeNull();
   });
+
+  it('leaves excludedTabIds ungrouped without counting them as skipped', async () => {
+    const fake = fakeStrip([tab(1), tab(2), tab(3)]);
+
+    const result = await applyGroups(
+      proposal(proposed('example.com', 'Example', 'blue', 1, [1, 2, 3])),
+      { api: fake.api, capabilities: WITH_GROUPS, excludedTabIds: new Set([2]) },
+    );
+
+    expect(result.skipped).toBe(0);
+    expect(result.groups.map((group) => group.tabIds)).toEqual([[1, 3]]);
+    expect(fake.membersOf('Example')).toEqual([1, 3]);
+  });
 });
 
 describe('undoGroups', () => {
@@ -1180,5 +1193,29 @@ describe('savePlanAsTabGroups and undoSavedPlanGroups', () => {
     await undoSavedPlanGroups(all, { api: fake.api, capabilities: WITH_GROUPS });
     // Pre-existing "Saved" group stays intact; Alpha and Beta are removed.
     expect([...fake.groups.values()].map((g) => g.title)).toEqual(['Saved']);
+  });
+
+  it('leaves excludedTabIds out of cross-window moves and native tab grouping in savePlanAsTabGroups', async () => {
+    const fake = fakeMultiWindowStrip([
+      { ...tab(1, 1), active: true },
+      tab(2, 1),
+      { ...tab(3, 2), active: true },
+    ]);
+
+    const result = await savePlanAsTabGroups(
+      [{ key: 'math', title: 'Mathematics', color: 'blue', tabIds: [1, 2, 3] }],
+      {
+        api: fake.api,
+        capabilities: WITH_GROUPS,
+        focusedWindowId: 1,
+        excludedTabIds: new Set([3]),
+      },
+    );
+
+    expect(result.skipped).toBe(0);
+    expect(result.groups[0]?.tabIds).toEqual([1, 2]);
+    // Tab 3 stays untouched in window 2.
+    expect(fake.strips.size).toBe(2);
+    expect(fake.strips.get(2)?.map((t) => t.id)).toEqual([3]);
   });
 });

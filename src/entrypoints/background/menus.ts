@@ -63,7 +63,16 @@ const ITEMS: readonly (readonly [string, MessageKey])[] = [
   [ALLOW_DUPLICATES_ID, 'menuAllowDuplicates'],
 ];
 
-/** The context of the menu on the icon, which is where the guard's items live. */
+const PAUSE_DURATIONS: Readonly<Record<string, number | null>> = {
+  [PAUSE_15_MIN_ID]: PAUSE_15_MIN_MS,
+  [PAUSE_1_HOUR_ID]: PAUSE_1_HOUR_MS,
+  [PAUSE_RESTART_ID]: null,
+};
+
+async function allowSite(url: string): Promise<void> {
+  const pattern = duplicateWhitelistPattern(url);
+  if (pattern !== null) await addDuplicateWhitelistPattern(pattern);
+}
 const ACTION_CONTEXTS: readonly string[] = ['action'];
 
 /**
@@ -167,24 +176,11 @@ export function registerMenus(options: MenusOptions): Menus {
   async function guardClicked(menuItemId: string | number): Promise<boolean> {
     if (menuItemId === REOPEN_DUPLICATE_ID || menuItemId === REOPEN_ALLOW_SITE_ID) {
       const entry = await guard.reopenLastDuplicate();
-      if (menuItemId === REOPEN_ALLOW_SITE_ID && entry !== null) {
-        const pattern = duplicateWhitelistPattern(entry.url);
-        if (pattern !== null) await addDuplicateWhitelistPattern(pattern);
-      }
+      if (menuItemId === REOPEN_ALLOW_SITE_ID && entry !== null) await allowSite(entry.url);
       return true;
     }
-    if (
-      menuItemId === PAUSE_15_MIN_ID ||
-      menuItemId === PAUSE_1_HOUR_ID ||
-      menuItemId === PAUSE_RESTART_ID
-    ) {
-      await guard.pause(
-        menuItemId === PAUSE_15_MIN_ID
-          ? PAUSE_15_MIN_MS
-          : menuItemId === PAUSE_1_HOUR_ID
-            ? PAUSE_1_HOUR_MS
-            : null,
-      );
+    if (typeof menuItemId === 'string' && menuItemId in PAUSE_DURATIONS) {
+      await guard.pause(PAUSE_DURATIONS[menuItemId]!);
       return true;
     }
     return false;
@@ -193,30 +189,11 @@ export function registerMenus(options: MenusOptions): Menus {
   async function clicked(info: MenuClickInfo, tab?: ClickedTab): Promise<void> {
     if (await guardClicked(info.menuItemId)) return;
 
-    // The tab's own URL first: it is the page as the browser currently has it, while
-    // `pageUrl` is the URL the menu was opened on. They differ only if the page navigated
-    // with the menu open, and then the tab is what the user is now looking at. On the
-    // `tab` context Firefox gives no `pageUrl` at all, so one of the two is needed anyway.
     const url = tab?.url ?? info.pageUrl ?? '';
     if (url === '') return;
-    switch (info.menuItemId) {
-      case KEEP_ALWAYS_ID:
-        // `true`: the title says "sempre", which is the keep of §9 with no expiry.
-        await keepTab(url, now(), true);
-        return;
-      case PROTECT_SITE_ID:
-        // A URL with no registrable domain adds nothing, and says so by answering `null`.
-        await protectSite(url);
-        return;
-      case ALLOW_DUPLICATES_ID: {
-        const pattern = duplicateWhitelistPattern(url);
-        if (pattern !== null) await addDuplicateWhitelistPattern(pattern);
-        return;
-      }
-      // Another extension's item, or one of ours from a version that had more.
-      default:
-        return;
-    }
+    if (info.menuItemId === KEEP_ALWAYS_ID) await keepTab(url, now(), true);
+    else if (info.menuItemId === PROTECT_SITE_ID) await protectSite(url);
+    else if (info.menuItemId === ALLOW_DUPLICATES_ID) await allowSite(url);
   }
 
   // A profile with no menus API at all keeps the rest of the extension: three items the

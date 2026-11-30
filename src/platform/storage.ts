@@ -70,9 +70,7 @@ export interface StorageItem<T> {
 }
 
 function defineItem<T>(key: StorageItemKey, fallback: T): StorageItem<T> {
-  const colon = key.indexOf(':');
-  const areaName = key.slice(0, colon) as 'local' | 'session';
-  const name = key.slice(colon + 1);
+  const [areaName, name] = key.split(':') as ['local' | 'session', string];
   const area = () => browser.storage[areaName];
 
   return {
@@ -90,9 +88,9 @@ function defineItem<T>(key: StorageItemKey, fallback: T): StorageItem<T> {
         changes: Record<string, { readonly newValue?: unknown }>,
         changedArea: string,
       ): void => {
-        if (changedArea !== areaName || !(name in changes)) return;
-        const next = changes[name]?.newValue;
-        callback((next === undefined ? fallback : next) as T);
+        if (changedArea === areaName && name in changes) {
+          callback((changes[name]?.newValue ?? fallback) as T);
+        }
       };
       browser.storage.onChanged.addListener(listener);
       return () => {
@@ -205,6 +203,21 @@ export const organizeSnoozeUntilItem = /*#__PURE__*/ defineItem<number>(
 /** Timestamp (ms epoch) of the last periodic Autopilot check for liked YouTube videos. */
 export const ytLikedCheckedAtItem = /*#__PURE__*/ defineItem<number>('session:ytLikedCheckedAt', 0);
 
+/** Tab IDs opened in the background from another tab (Ctrl+click, middle-click, etc.) in this session. */
+export const bgOpenedTabsItem = /*#__PURE__*/ defineItem<number[]>('session:bgOpenedTabs', []);
+
+/** Tab IDs manually dragged/reordered by the user in this session. */
+export const manualMovedTabsItem = /*#__PURE__*/ defineItem<number[]>(
+  'session:manualMovedTabs',
+  [],
+);
+
+/** Tracks extension-initiated tab moves (`token -> expiry ms`) across contexts so `onMoved`/`onAttached` ignore them. */
+export const extMoveGuardItem = /*#__PURE__*/ defineItem<Record<string, number>>(
+  'session:extMoveGuard',
+  {},
+);
+
 /**
  * Local cache of YouTube video durations (`videoId` → `{ seconds, fetchedAt }`), populated
  * only when the user opts into YouTube duration sorting so each video is fetched at most once.
@@ -240,27 +253,19 @@ function webLocks(): WebLockManager | undefined {
     : undefined;
 }
 
-function serializeLocal<T>(key: StorageItemKey, action: () => Promise<T>): Promise<T> {
-  const previous = queues.get(key) ?? Promise.resolve();
-  // `action` runs whether the operation before it resolved or rejected: one failed write
-  // must not block the key forever.
-  const next = previous.then(action, action);
-  queues.set(
-    key,
-    next.catch(() => undefined),
-  );
-  return next;
-}
-
 function serialize<T>(
   key: StorageItemKey,
   action: () => Promise<T>,
   localOnly = false,
 ): Promise<T> {
   const locks = localOnly ? undefined : webLocks();
-  return locks !== undefined
-    ? locks.request(`td:storage:${key}`, () => action())
-    : serializeLocal(key, action);
+  if (locks !== undefined) return locks.request(`td:storage:${key}`, () => action());
+  const next = (queues.get(key) ?? Promise.resolve()).then(action, action);
+  queues.set(
+    key,
+    next.catch(() => undefined),
+  );
+  return next;
 }
 
 function editItem<T, R = void>(
@@ -308,13 +313,12 @@ export async function withAiLock<T>(
  * lock immediately when the user starts an interactive AI run in the side panel.
  */
 export function preemptBackgroundAi(): void {
-  if (typeof BroadcastChannel !== 'function') return;
   try {
     const channel = new BroadcastChannel(AI_CONTROL_CHANNEL);
     channel.postMessage('preempt');
     channel.close();
   } catch {
-    // Ignore environments where BroadcastChannel is restricted.
+    // Ignore environments where BroadcastChannel is absent or restricted.
   }
 }
 
@@ -323,7 +327,6 @@ export function preemptBackgroundAi(): void {
  * aborts its session immediately instead of holding `td:on-device-ai` for up to 90 s.
  */
 export function onBackgroundAiPreempt(listener: () => void): () => void {
-  if (typeof BroadcastChannel !== 'function') return () => undefined;
   try {
     const channel = new BroadcastChannel(AI_CONTROL_CHANNEL);
     channel.onmessage = (event: MessageEvent) => {
@@ -467,6 +470,73 @@ export function mergeYouTubeDurations(
 /** Clears the local YouTube duration cache (e.g. when the user disables the feature). */
 export function clearYouTubeDurations(): Promise<void> {
   return serialize(ytDurationsItem.key, () => ytDurationsItem.setValue({}));
+}
+
+/** Reads a session tab-ID list as a set, serialized behind any in-flight update. */
+export function readTabIdSet(item: StorageItem<number[]>): Promise<ReadonlySet<number>> {
+  return editItem(item, (stored) => ({ result: new Set(stored) }));
+}
+
+/** Serialized read-modify-write for a session tab-ID list; skips writes when `change` returns `false`. */
+export function updateTabIdSet(
+  item: StorageItem<number[]>,
+  change: (ids: Set<number>) => boolean,
+): Promise<void> {
+  return editItem(item, (stored) => {
+    const ids = new Set(stored);
+    return change(ids) ? { next: [...ids], result: undefined } : undefined;
+  });
+}
+
+/** Reads the combined set of session-protected tab IDs enabled by `settings` (or `undefined`). */
+export async function readExcludedOrganizeTabIds(
+  settings: Pick<Settings, 'skipBackgroundOpenedTabs' | 'skipManuallyMovedTabs'>,
+): Promise<ReadonlySet<number> | undefined> {
+  const items = [
+    ...(settings.skipBackgroundOpenedTabs ? [bgOpenedTabsItem] : []),
+    ...(settings.skipManuallyMovedTabs ? [manualMovedTabsItem] : []),
+  ];
+  return items.length === 0
+    ? undefined
+    : new Set((await Promise.all(items.map(readTabIdSet))).flatMap((s) => [...s]));
+}
+
+export const EXT_MOVE_GRACE_MS = 400;
+const EXT_MOVE_CTX = Math.random().toString(36).slice(2, 6);
+let extMoveSeq = 0;
+
+/**
+ * Wraps extension-initiated tab moves/grouping so `tabs.onMoved`/`tabs.onAttached` ignore them
+ * while genuine user drags remain detected immediately after `EXT_MOVE_GRACE_MS`.
+ */
+export async function withExtensionMoves<T>(action: () => Promise<T>): Promise<T> {
+  const token = `${EXT_MOVE_CTX}${++extMoveSeq}`;
+  const mark = (ttl: number) =>
+    editItem(extMoveGuardItem, (cur) => {
+      const at = Date.now();
+      const next: Record<string, number> = { [token]: at + ttl };
+      for (const [k, u] of Object.entries(cur)) if (k !== token && u > at) next[k] = u;
+      return { next, result: undefined };
+    }).catch(() => undefined);
+  await mark(15_000);
+  try {
+    return await action();
+  } finally {
+    await mark(EXT_MOVE_GRACE_MS);
+  }
+}
+
+/**
+ * Records `tabId` in `session:manualMovedTabs` only if no extension move was active at `at`,
+ * serialized on `manualMovedTabsItem.key` so reads and `onRemoved` strictly follow it.
+ */
+export function recordManualMoveIfUser(tabId: number, at: number): Promise<void> {
+  return serialize(manualMovedTabsItem.key, async () => {
+    const guard = await extMoveGuardItem.getValue().catch(() => ({}));
+    if (Object.values(guard).some((u) => u > at)) return;
+    const ids = new Set(await manualMovedTabsItem.getValue());
+    if (!ids.has(tabId)) await manualMovedTabsItem.setValue([...ids, tabId]);
+  });
 }
 
 /** Stores the settings as one value, serialized so rapid updates never clobber each other. */
@@ -670,7 +740,7 @@ export function addExemptions(
   return updateGuardState((state) => ({
     ...state,
     exemptions: [
-      ...activeOf(state.exemptions, now),
+      ...state.exemptions.filter((e) => e.until > now),
       ...targets.map((target) => ({ ...target, until: now + ttlMs })),
     ],
   }));
@@ -722,10 +792,6 @@ export function addProtectedDomain(domain: string): Promise<void> {
  */
 export function addDuplicateWhitelistPattern(pattern: string): Promise<void> {
   return appendUnique(duplicateWhitelistItem, pattern, false);
-}
-
-function activeOf(exemptions: readonly GuardExemption[], now: number): GuardExemption[] {
-  return exemptions.filter((exemption) => exemption.until > now);
 }
 
 /**
@@ -781,8 +847,7 @@ export function rememberAutoClosed(archiveId: string): Promise<void> {
 
 /** The exemptions still standing at `now`. */
 export async function readExemptions(now: number): Promise<GuardExemption[]> {
-  const state = await guardStateItem.getValue();
-  return activeOf(state.exemptions, now);
+  return (await guardStateItem.getValue()).exemptions.filter((e) => e.until > now);
 }
 
 /**

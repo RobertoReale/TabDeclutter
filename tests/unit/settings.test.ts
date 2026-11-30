@@ -19,6 +19,7 @@ import { DEFAULT_SCORING_CONFIG as CONFIG } from '../../src/core/scoring.config'
 import { DAY, HOUR, MINUTE } from '../../src/core/time';
 import {
   DEFAULT_SETTINGS,
+  isBackgroundOpenedTab,
   NO_GROUP_ID,
   type ActivityStore,
   type ArchivedTab,
@@ -149,6 +150,20 @@ describe('the settings of §4.6 that change the core', () => {
     const pruned = pruneArchiveEntries(entries, { now: NOW, retentionDays: 7 });
     expect(pruned.dropped).toBe(1);
     expect(pruned.kept.map((entry) => entry.id)).toEqual(['fresh']);
+  });
+
+  it('skipBackgroundOpenedTabs and skipManuallyMovedTabs default to off and detect background opener-linked tabs', () => {
+    expect(DEFAULT_SETTINGS.skipBackgroundOpenedTabs).toBe(false);
+    expect(DEFAULT_SETTINGS.skipManuallyMovedTabs).toBe(false);
+    expect(isBackgroundOpenedTab({ id: 10, active: false, openerTabId: 1, incognito: false })).toBe(
+      true,
+    );
+    expect(isBackgroundOpenedTab({ active: false, openerTabId: 1 })).toBe(false);
+    expect(isBackgroundOpenedTab({ id: 10, active: true, openerTabId: 1 })).toBe(false);
+    expect(isBackgroundOpenedTab({ id: 10, active: false })).toBe(false);
+    expect(isBackgroundOpenedTab({ id: 10, active: false, openerTabId: 1, incognito: true })).toBe(
+      false,
+    );
   });
 });
 

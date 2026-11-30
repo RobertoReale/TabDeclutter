@@ -14,13 +14,19 @@ import type { Capabilities } from '../../src/platform/capabilities';
 import {
   activityItem,
   aiBgCooldownUntilItem,
+  bgOpenedTabsItem,
+  EXT_MOVE_GRACE_MS,
+  extMoveGuardItem,
+  manualMovedTabsItem,
   pauseGuard,
   preemptBackgroundAi,
   readAiProposalState,
   readSettings,
+  readTabIdSet,
   saveAiProposalState,
   saveSettings,
   startGuardGrace,
+  withExtensionMoves,
 } from '../../src/platform/storage';
 import { movableTabsSignature } from '../../src/platform/windows';
 
@@ -810,6 +816,282 @@ describe('background/autopilot reliability', () => {
     await flushAsync();
     // Rust bucket keeps window 2 (where its active focused tab 2 sits) and pulls tab 1 into win 2.
     expect(moveSpy).toHaveBeenCalledWith(1, expect.objectContaining({ windowId: 2 }));
+  });
+
+  it('tracks Ctrl+click background-opened tabs across onCreated/onReplaced/onRemoved/onStartup and skips them when enabled', async () => {
+    let onReplacedListener: ((addedId: number, removedId: number) => void) | undefined;
+    vi.spyOn(fakeBrowser.tabs.onReplaced, 'addListener').mockImplementation((listener) => {
+      onReplacedListener = listener as (addedId: number, removedId: number) => void;
+    });
+
+    const liveTabs = [
+      {
+        id: 101,
+        windowId: 1,
+        index: 0,
+        url: 'https://www.youtube.com/watch?v=1',
+        title: 'YT 1',
+        pinned: false,
+        audible: false,
+        active: true,
+        discarded: false,
+        incognito: false,
+        groupId: NO_GROUP_ID,
+      },
+      {
+        id: 102,
+        windowId: 1,
+        index: 1,
+        url: 'https://github.com/ctrl-opened',
+        title: 'GitHub Ctrl',
+        pinned: false,
+        audible: false,
+        active: false,
+        discarded: false,
+        incognito: false,
+        groupId: NO_GROUP_ID,
+        openerTabId: 101,
+      },
+      {
+        id: 103,
+        windowId: 2,
+        index: 0,
+        url: 'https://github.com/a',
+        title: 'GitHub A',
+        pinned: false,
+        audible: false,
+        active: true,
+        discarded: false,
+        incognito: false,
+        groupId: NO_GROUP_ID,
+      },
+      {
+        id: 104,
+        windowId: 2,
+        index: 1,
+        url: 'https://github.com/b',
+        title: 'GitHub B',
+        pinned: false,
+        audible: false,
+        active: false,
+        discarded: false,
+        incognito: false,
+        groupId: NO_GROUP_ID,
+      },
+    ];
+    vi.spyOn(fakeBrowser.windows, 'getLastFocused').mockResolvedValue({ id: 1 } as never);
+    vi.spyOn(fakeBrowser.tabs, 'query').mockImplementation((async () => liveTabs) as never);
+    const moveSpy = vi.spyOn(fakeBrowser.tabs, 'move').mockResolvedValue({} as never);
+
+    await saveSettings({
+      ...DEFAULT_SETTINGS,
+      autoOrganize: true,
+      skipBackgroundOpenedTabs: true,
+      autoOrganizeMode: 'site',
+      autoWindowMode: 'split-windows',
+    });
+
+    const autopilot = registerAutopilot({ now: () => NOW, capabilities: CHROME_CAPS });
+
+    // Trigger onCreated for: Ctrl+click background tab (102), normal foreground link (103),
+    // restored/no-opener background tab (104), and incognito background tab (105).
+    await fakeBrowser.tabs.onCreated.trigger({
+      id: 102,
+      active: false,
+      openerTabId: 101,
+      incognito: false,
+    } as never);
+    await fakeBrowser.tabs.onCreated.trigger({
+      id: 103,
+      active: true,
+      openerTabId: 101,
+      incognito: false,
+    } as never);
+    await fakeBrowser.tabs.onCreated.trigger({
+      id: 104,
+      active: false,
+      incognito: false,
+    } as never);
+    await fakeBrowser.tabs.onCreated.trigger({
+      id: 105,
+      active: false,
+      openerTabId: 101,
+      incognito: true,
+    } as never);
+    await flushAsync();
+
+    expect([...(await readTabIdSet(bgOpenedTabsItem))]).toEqual([102]);
+
+    // Even after the user visits tab 102 (`active: true`), it stays protected for the session.
+    liveTabs[1]!.active = true;
+    await autopilot.run();
+    expect(moveSpy).not.toHaveBeenCalledWith(102, expect.anything());
+
+    // Chrome discards/replaces tab 102 -> 202: protection follows the new tab ID.
+    onReplacedListener?.(202, 102);
+    await flushAsync();
+    expect([...(await readTabIdSet(bgOpenedTabsItem))]).toEqual([202]);
+
+    // Disabling the setting lets the tab be organized normally again.
+    liveTabs[1]!.id = 202;
+    liveTabs[1]!.active = false;
+    await saveSettings({
+      ...DEFAULT_SETTINGS,
+      autoOrganize: true,
+      skipBackgroundOpenedTabs: false,
+      autoOrganizeMode: 'site',
+      autoWindowMode: 'split-windows',
+    });
+    moveSpy.mockClear();
+    await autopilot.run();
+    expect(moveSpy).toHaveBeenCalledWith(202, expect.anything());
+
+    // Closing tab 202 removes it from session storage; startup clears any leftover entries.
+    await fakeBrowser.tabs.onRemoved.trigger(202, { windowId: 1, isWindowClosing: false });
+    await flushAsync();
+    expect([...(await readTabIdSet(bgOpenedTabsItem))]).toEqual([]);
+
+    await bgOpenedTabsItem.setValue([999]);
+    await fakeBrowser.runtime.onStartup.trigger();
+    await flushAsync();
+    expect([...(await readTabIdSet(bgOpenedTabsItem))]).toEqual([]);
+  });
+
+  it('tracks manually moved/attached tabs, ignores extension-initiated moves, and keeps them untouched when skipManuallyMovedTabs is enabled', async () => {
+    let onReplacedListener: ((addedTabId: number, removedTabId: number) => void) | undefined;
+    let onMovedListener: ((tabId: number) => void) | undefined;
+    let onAttachedListener: ((tabId: number) => void) | undefined;
+    vi.spyOn(fakeBrowser.tabs.onReplaced, 'addListener').mockImplementation((listener) => {
+      onReplacedListener = listener;
+    });
+    vi.spyOn(fakeBrowser.tabs.onMoved, 'addListener').mockImplementation((listener) => {
+      onMovedListener = listener as (tabId: number) => void;
+    });
+    vi.spyOn(fakeBrowser.tabs.onAttached, 'addListener').mockImplementation((listener) => {
+      onAttachedListener = listener as (tabId: number) => void;
+    });
+
+    const liveTabs: TabInfo[] = [
+      {
+        id: 101,
+        windowId: 1,
+        index: 0,
+        url: 'https://github.com/org/one',
+        title: 'GitHub 1',
+        pinned: false,
+        audible: false,
+        active: true,
+        discarded: false,
+        hidden: false,
+        incognito: false,
+        groupId: NO_GROUP_ID,
+      },
+      {
+        id: 102,
+        windowId: 1,
+        index: 1,
+        url: 'https://www.youtube.com/watch?v=1',
+        title: 'YouTube 1',
+        pinned: false,
+        audible: false,
+        active: false,
+        discarded: false,
+        hidden: false,
+        incognito: false,
+        groupId: NO_GROUP_ID,
+      },
+      {
+        id: 103,
+        windowId: 1,
+        index: 2,
+        url: 'https://github.com/org/two',
+        title: 'GitHub 2',
+        pinned: false,
+        audible: false,
+        active: false,
+        discarded: false,
+        hidden: false,
+        incognito: false,
+        groupId: NO_GROUP_ID,
+      },
+      {
+        id: 104,
+        windowId: 2,
+        index: 0,
+        url: 'https://www.youtube.com/watch?v=2',
+        title: 'YouTube 2',
+        pinned: false,
+        audible: false,
+        active: false,
+        discarded: false,
+        hidden: false,
+        incognito: false,
+        groupId: NO_GROUP_ID,
+      },
+    ];
+    vi.spyOn(fakeBrowser.windows, 'getLastFocused').mockResolvedValue({ id: 1 } as never);
+    vi.spyOn(fakeBrowser.tabs, 'query').mockImplementation((async () => liveTabs) as never);
+    const moveSpy = vi.spyOn(fakeBrowser.tabs, 'move').mockResolvedValue({} as never);
+
+    await saveSettings({
+      ...DEFAULT_SETTINGS,
+      autoOrganize: true,
+      skipManuallyMovedTabs: true,
+      autoOrganizeMode: 'site',
+      autoWindowMode: 'split-windows',
+    });
+
+    const autopilot = registerAutopilot({ now: () => NOW, capabilities: CHROME_CAPS });
+
+    // Extension-initiated moves (during `withExtensionMoves` and inside its short grace window)
+    // must NOT be recorded as manual user drags.
+    await withExtensionMoves(async () => {
+      onMovedListener?.(101);
+      onAttachedListener?.(104);
+    });
+    onMovedListener?.(103);
+    await flushAsync();
+    expect([...(await readTabIdSet(manualMovedTabsItem))]).toEqual([]);
+
+    // Once the short extension-move grace window expires, manual drags (same-window `onMoved`
+    // and cross-window `onAttached`) are recorded immediately.
+    await extMoveGuardItem.setValue({ old: Date.now() - EXT_MOVE_GRACE_MS - 1 });
+    onMovedListener?.(102);
+    onAttachedListener?.(104);
+    await flushAsync();
+    expect([...(await readTabIdSet(manualMovedTabsItem))]).toEqual([102, 104]);
+
+    // Autopilot never moves manually dragged tabs 102 and 104 while `skipManuallyMovedTabs` is on.
+    await autopilot.run();
+    expect(moveSpy).not.toHaveBeenCalledWith(102, expect.anything());
+    expect(moveSpy).not.toHaveBeenCalledWith(104, expect.anything());
+
+    // Chrome `onReplaced` remaps the protected ID seamlessly.
+    onReplacedListener?.(202, 102);
+    await flushAsync();
+    expect([...(await readTabIdSet(manualMovedTabsItem))]).toEqual([104, 202]);
+
+    // Disabling the setting lets the tab be organized again, while keeping it tracked if re-enabled.
+    liveTabs[1]!.id = 202;
+    await saveSettings({
+      ...DEFAULT_SETTINGS,
+      autoOrganize: true,
+      skipManuallyMovedTabs: false,
+      autoOrganizeMode: 'site',
+      autoWindowMode: 'split-windows',
+    });
+    moveSpy.mockClear();
+    await autopilot.run();
+    expect(moveSpy).toHaveBeenCalledWith(202, expect.anything());
+
+    // Closing removes it; startup clears any remaining manual-move entries.
+    await fakeBrowser.tabs.onRemoved.trigger(202, { windowId: 1, isWindowClosing: false });
+    await flushAsync();
+    expect([...(await readTabIdSet(manualMovedTabsItem))]).toEqual([104]);
+
+    await fakeBrowser.runtime.onStartup.trigger();
+    await flushAsync();
+    expect([...(await readTabIdSet(manualMovedTabsItem))]).toEqual([]);
   });
 });
 

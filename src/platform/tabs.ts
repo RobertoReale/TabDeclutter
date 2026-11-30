@@ -30,6 +30,7 @@ import {
   addProtectedDomain,
   addToArchive,
   removeFromArchive,
+  withExtensionMoves,
 } from './storage';
 import { archiveEntries, planRestores } from '../core/actions';
 import type { ArchivedTab, ArchiveReason, TabInfo } from '../core/types';
@@ -77,8 +78,8 @@ export interface TabsApi {
   };
 }
 
-function api(): TabsApi {
-  return browser as unknown as TabsApi;
+function api(): ActionsApi {
+  return browser as unknown as ActionsApi;
 }
 
 /**
@@ -180,10 +181,6 @@ export interface ActionsApi extends TabsApi {
   };
 }
 
-function actionsApi(): ActionsApi {
-  return browser as unknown as ActionsApi;
-}
-
 /** What every action takes: the API to call and the capabilities to respect. */
 export interface ActionContext {
   readonly api?: ActionsApi;
@@ -196,46 +193,36 @@ export type Attempt<T> = { readonly ok: true; readonly value: T } | { readonly o
 /**
  * Runs a browser call and reports failure instead of throwing (PLAN.md §8.6: "Tab closed
  * in the meantime (`tabs.remove` fails) | Ignore the error and rebuild the index").
- *
- * A discriminated result rather than `undefined` for failure, because several of these
- * calls resolve with `undefined` when they succeed: Firefox's `tabs.discard` is one, so
- * "did it work" cannot be read off the value.
- *
- * Exported because the same rule governs applying and undoing groups (PLAN.md §7.4, "a
- * tab closed in the meantime"), and one definition of "already gone is not an error" is
- * worth more than a second copy of these six lines in `groups.ts`.
  */
 export async function attempt<T>(action: () => Promise<T>): Promise<Attempt<T>> {
   try {
     return { ok: true, value: await action() };
   } catch {
-    // The tab, window or group is gone — which is the state the caller wanted anyway.
     return { ok: false };
   }
+}
+
+async function queryTabGroups(
+  tabsApi: ActionsApi,
+  capabilities: Capabilities,
+): Promise<BrowserTabGroup[]> {
+  if (!capabilities.tabGroups) return [];
+  const found = await attempt(async () => (await tabsApi.tabGroups?.query({})) ?? []);
+  return found.ok ? found.value : [];
 }
 
 /**
  * `groupId` → title, for the groups the given tabs are in (PLAN.md §5.5): what an archive
  * entry keeps so a restore can find the group again by name.
- *
- * Nothing is asked of a browser without native tab groups, and nothing when no tab is in
- * one — the common case, and one query saved on every close.
  */
 export async function groupTitlesOf(
   tabs: readonly TabInfo[],
   context: ActionContext = {},
 ): Promise<ReadonlyMap<number, string>> {
   const titles = new Map<number, string>();
-  const capabilities = context.capabilities ?? caps;
-  if (!capabilities.tabGroups) return titles;
   if (!tabs.some((tab) => tab.groupId !== NO_GROUP_ID)) return titles;
-
-  const api = context.api ?? actionsApi();
-  const found = await attempt(async () => (await api.tabGroups?.query({})) ?? []);
-  if (!found.ok) return titles;
-  for (const group of found.value) {
-    if (group.id === undefined || group.title === undefined || group.title === '') continue;
-    titles.set(group.id, group.title);
+  for (const group of await queryTabGroups(context.api ?? api(), context.capabilities ?? caps)) {
+    if (group.id !== undefined && group.title) titles.set(group.id, group.title);
   }
   return titles;
 }
@@ -265,8 +252,8 @@ async function archiveAndStore(
   options: CloseOptions,
 ): Promise<readonly ArchivedTab[]> {
   const entries = archiveEntries(tabs, now, {
-    ...(options.reason === undefined ? {} : { reason: options.reason }),
-    ...(options.duplicateOfUrl === undefined ? {} : { duplicateOfUrl: options.duplicateOfUrl }),
+    reason: options.reason,
+    duplicateOfUrl: options.duplicateOfUrl,
     groupTitles: await groupTitlesOf(tabs, options),
   });
   await addToArchive(entries);
@@ -290,68 +277,37 @@ export async function closeTabs(
   options: CloseOptions = {},
 ): Promise<readonly ArchivedTab[]> {
   if (tabs.length === 0) return [];
-  const api = options.api ?? actionsApi();
+  const tabsApi = options.api ?? api();
   const entries = await archiveAndStore(tabs, now, options);
-  // One call for the batch: a tab the user closed a moment ago makes the whole call fail
-  // on Chrome, so the ids are tried again one by one rather than left open.
   await retryBatch(
     tabs.map((tab) => tab.id),
-    (batch) => api.tabs.remove(batch),
+    (batch) => tabsApi.tabs.remove(batch),
   );
   return entries;
 }
 
-/**
- * "Chiudi la finestra" (PLAN.md §9): every tab of the window is archived, then the window
- * is closed.
- *
- * `tabs` is the whole tab list, not the window's: the window's own tabs are picked out of
- * it here, so a caller never has to query again. Archiving them with `reason: 'window'`
- * is what lets the Archive view offer "restore the window" later.
- */
 export async function closeWindow(
   windowId: number,
   tabs: readonly TabInfo[],
   now: number,
   options: ActionContext = {},
 ): Promise<readonly ArchivedTab[]> {
-  const api = options.api ?? actionsApi();
+  const tabsApi = options.api ?? api();
   const inWindow = tabs.filter((tab) => tab.windowId === windowId);
-  // No tab of ours in it: a window we cannot archive is a window we do not close.
   if (inWindow.length === 0) return [];
 
   const entries = await archiveAndStore(inWindow, now, { ...options, reason: 'window' });
-  await attempt(() => api.windows.remove(windowId));
+  await attempt(() => tabsApi.windows.remove(windowId));
   return entries;
 }
 
-/**
- * "Annulla" and "Ripristina" (PLAN.md §9), which are one operation: an archive entry goes
- * back to being a tab, and leaves the archive.
- *
- * The browser's own memory of the close is preferred — `sessions.restore` brings back the
- * page's history and scroll position, which `tabs.create` cannot — and the last 25 closes
- * are all it keeps, so an older entry falls back to `tabs.create` with the window and
- * index it was closed at. A window that is gone makes that `create` fail, and it is tried
- * again in the current window, which is what §9 asks of a restore from the archive.
- *
- * The exemptions come in two writes and the first one happens **before** any tab exists
- * (PLAN.md §8.6): the duplicate guard reacts to `onCreated`, so a restore that registered
- * itself afterwards would race the guard and could have its tab closed again. The URL is
- * known in advance and is enough to recognise the tab; the id is only known afterwards,
- * and is written then so a tab that navigates away still stays exempt.
- *
- * Only the entries that came back are removed from the archive: one that could not be
- * restored is still a tab the user may want, and leaving it there is the recoverable half
- * of the failure.
- */
 export async function restoreTabs(
   entries: readonly ArchivedTab[],
   now: number,
   options: ActionContext = {},
 ): Promise<readonly number[]> {
   if (entries.length === 0) return [];
-  const api = options.api ?? actionsApi();
+  const tabsApi = options.api ?? api();
 
   await addExemptions(
     entries.map((entry) => ({ url: entry.url })),
@@ -359,31 +315,25 @@ export async function restoreTabs(
   );
 
   const closed = await attempt(
-    async () => (await api.sessions?.getRecentlyClosed({ maxResults: MAX_SESSION_RESULTS })) ?? [],
+    async () =>
+      (await tabsApi.sessions?.getRecentlyClosed({ maxResults: MAX_SESSION_RESULTS })) ?? [],
   );
   const steps = planRestores(
     entries,
     (closed.ok ? closed.value : []).flatMap((s) =>
-      s.tab === undefined
-        ? []
-        : [
-            {
-              ...(s.tab.sessionId === undefined ? {} : { sessionId: s.tab.sessionId }),
-              ...(s.tab.url === undefined ? {} : { url: s.tab.url }),
-            },
-          ],
+      s.tab === undefined ? [] : [{ sessionId: s.tab.sessionId, url: s.tab.url }],
     ),
   );
 
   const restoredIds: number[] = [];
   const restoredEntryIds: string[] = [];
   for (const step of steps) {
-    const tab = await restoreOne(step, api);
+    const tab = await restoreOne(step, tabsApi);
     if (tab === null) continue;
     restoredEntryIds.push(step.entry.id);
     if (tab.id !== undefined) {
       restoredIds.push(tab.id);
-      await regroup(tab, step.entry.groupTitle, api, options.capabilities ?? caps);
+      await regroup(tab, step.entry.groupTitle, tabsApi, options.capabilities ?? caps);
     }
   }
 
@@ -444,23 +394,18 @@ async function restoreOne(
 async function regroup(
   tab: BrowserTab,
   groupTitle: string | undefined,
-  api: ActionsApi,
+  tabsApi: ActionsApi,
   capabilities: Capabilities,
 ): Promise<void> {
   if (groupTitle === undefined || tab.id === undefined) return;
-  if (!capabilities.tabGroups) return;
-
-  const found = await attempt(async () => (await api.tabGroups?.query({})) ?? []);
-  if (!found.ok) return;
-  const matching = found.value.filter(
+  const matching = (await queryTabGroups(tabsApi, capabilities)).filter(
     (group) => group.id !== undefined && group.title === groupTitle,
   );
   const group = matching.find((candidate) => candidate.windowId === tab.windowId) ?? matching[0];
   if (group?.id === undefined) return;
-
-  const tabId = tab.id;
-  const groupId = group.id;
-  await attempt(() => api.tabs.group({ tabIds: [tabId], groupId }));
+  await withExtensionMoves(() =>
+    attempt(() => tabsApi.tabs.group({ tabIds: [tab.id!], groupId: group.id! })),
+  );
 }
 
 /**
@@ -500,20 +445,9 @@ export async function discardTab(
   options: ActionContext = {},
 ): Promise<boolean> {
   if (tab.active || tab.discarded) return false;
-  const api = options.api ?? actionsApi();
-  const discarded = await attempt(() => api.tabs.discard(tab.id));
-  return discarded.ok;
+  return (await attempt(() => (options.api ?? api()).tabs.discard(tab.id))).ok;
 }
 
-/**
- * One tab as the core sees it, or `null` when it is not there to be acted on.
- *
- * The guard re-reads a tab between deciding about it and touching it (PLAN.md §8.6, "Tab
- * closed in the meantime"), and the two browsers disagree about what gone looks like:
- * Chrome rejects the call, Firefox resolves with nothing. Both answer `null` here, and so
- * does a tab another extension has hidden — for the same reason `asTabInfos` drops it, it
- * is not on screen (PLAN.md §5.5).
- */
 export async function getTab(tabId: number, tabsApi: TabsApi = api()): Promise<TabInfo | null> {
   const found = await attempt(() => tabsApi.tabs.get(tabId));
   if (!found.ok || found.value === undefined) return null;
@@ -521,25 +455,22 @@ export async function getTab(tabId: number, tabsApi: TabsApi = api()): Promise<T
   return tab ?? null;
 }
 
-/**
- * "Sposta e attiva" (PLAN.md §8.4.4), the moving half: the tab that stays takes the place
- * of the one that went.
- *
- * `NO_WINDOW` means "leave it where it is and only change the index", which is what a
- * closed tab with no window of its own can ask for. Failure is not an error: the tab, or
- * the window it was going to, may be gone by now.
- */
 export async function moveTab(
   tabId: number,
   windowId: number,
   index: number,
   options: ActionContext = {},
 ): Promise<boolean> {
-  const api = options.api ?? actionsApi();
-  const moved = await attempt(() =>
-    api.tabs.move(tabId, { ...(windowId === NO_WINDOW ? {} : { windowId }), index }),
-  );
-  return moved.ok;
+  return (
+    await withExtensionMoves(() =>
+      attempt(() =>
+        (options.api ?? api()).tabs.move(
+          tabId,
+          windowId === NO_WINDOW ? { index } : { windowId, index },
+        ),
+      ),
+    )
+  ).ok;
 }
 
 /**

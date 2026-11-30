@@ -166,28 +166,18 @@ export function pruneArchiveEntries(
   const cap = Math.max(options.cap ?? ARCHIVE_CAP, 0);
   const oldest = options.now - Math.max(options.retentionDays, 0) * DAY;
   const fresh = entries.filter((entry) => entry.closedAt > oldest);
-  const kept = fresh.length <= cap ? fresh : withinCap(fresh, cap);
+  let kept: readonly ArchivedTab[] = fresh;
+  if (fresh.length > cap) {
+    const keep = new Set(
+      fresh
+        .map((entry, position) => ({ closedAt: entry.closedAt, position }))
+        .sort((a, b) => b.closedAt - a.closedAt || a.position - b.position)
+        .slice(0, cap)
+        .map(({ position }) => position),
+    );
+    kept = fresh.filter((_, position) => keep.has(position));
+  }
   return { kept, dropped: entries.length - kept.length };
-}
-
-/**
- * The `cap` newest entries, still in the order they were given.
- *
- * `addToArchive` keeps the archive newest first, so in practice this is its own
- * `slice(0, cap)`; going through `closedAt` makes "the oldest go" true of a store that is
- * not in that order, which a migration or a hand-edited profile can leave behind.
- */
-function withinCap(entries: readonly ArchivedTab[], cap: number): readonly ArchivedTab[] {
-  const keep = new Set(
-    entries
-      .map((entry, position) => ({ closedAt: entry.closedAt, position }))
-      // Newest first, and on a tie the one that was stored first: the stored order is
-      // itself the record of which close came last.
-      .sort((a, b) => b.closedAt - a.closedAt || a.position - b.position)
-      .slice(0, cap)
-      .map(({ position }) => position),
-  );
-  return entries.filter((_, position) => keep.has(position));
 }
 
 /** What a sweep kept, and how many records went. */

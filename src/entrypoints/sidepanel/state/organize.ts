@@ -62,9 +62,13 @@ import {
   aiBusyUntilItem,
   aiProposalItem,
   aiProposalSignatureItem,
+  bgOpenedTabsItem,
+  manualMovedTabsItem,
   organizeSnoozeUntilItem,
   preemptBackgroundAi,
   readAiProposalState,
+  readExcludedOrganizeTabIds,
+  readTabIdSet,
   readYouTubeDurations,
   saveAiProposalState,
   withAiLock,
@@ -128,10 +132,65 @@ export {
   setScope,
 } from './organize-request';
 
+const EMPTY_ID_SET: ReadonlySet<number> = new Set();
+
+/** Tab IDs opened in the background from another tab in this session (`session:bgOpenedTabs`). */
+export const bgOpenedTabIds = signal<ReadonlySet<number>>(EMPTY_ID_SET);
+
+/** Tab IDs manually dragged/reordered by the user in this session (`session:manualMovedTabs`). */
+export const manualMovedTabIds = signal<ReadonlySet<number>>(EMPTY_ID_SET);
+
+/** Active set of session-protected tab IDs excluded from organization according to Settings. */
+export const excludedOrganizeTabIds = computed<ReadonlySet<number>>(() => {
+  const s = panelData.value?.settings;
+  const skipBg = s?.skipBackgroundOpenedTabs === true && bgOpenedTabIds.value.size > 0;
+  const skipManual = s?.skipManuallyMovedTabs === true && manualMovedTabIds.value.size > 0;
+  if (!skipBg && !skipManual) return EMPTY_ID_SET;
+  if (skipBg && !skipManual) return bgOpenedTabIds.value;
+  if (!skipBg && skipManual) return manualMovedTabIds.value;
+  const merged = new Set<number>(bgOpenedTabIds.value);
+  for (const id of manualMovedTabIds.value) merged.add(id);
+  return merged;
+});
+
+let watchingExcludedTabs = false;
+
+/** Hydrates and watches `session:bgOpenedTabs` and `session:manualMovedTabs` so previews stay live. */
+export async function loadExcludedOrganizeTabIds(): Promise<void> {
+  if (!watchingExcludedTabs) {
+    watchingExcludedTabs = true;
+    try {
+      bgOpenedTabsItem.watch((next) => {
+        bgOpenedTabIds.value = new Set(next);
+      });
+      manualMovedTabsItem.watch((next) => {
+        manualMovedTabIds.value = new Set(next);
+      });
+    } catch {
+      // Fallback in lightweight unit/extension test stubs without storage watchers.
+    }
+  }
+  const [bg, manual] = await Promise.all([
+    readTabIdSet(bgOpenedTabsItem).catch(() => EMPTY_ID_SET),
+    readTabIdSet(manualMovedTabsItem).catch(() => EMPTY_ID_SET),
+  ]);
+  bgOpenedTabIds.value = bg;
+  manualMovedTabIds.value = manual;
+}
+
+async function activeExcludedTabIds(): Promise<ReadonlySet<number> | undefined> {
+  const s = panelData.value?.settings;
+  if (s === undefined) return undefined;
+  const ids = await readExcludedOrganizeTabIds(s).catch(() => excludedOrganizeTabIds.value);
+  return ids !== undefined && ids.size > 0 ? ids : undefined;
+}
+
 /** The tabs the question is about (§4.4.1): the scope, over the current snapshot. */
 const scoped = computed<readonly TabInfo[]>(() => {
   const data = panelData.value;
-  return tabsInScope(data?.tabs ?? [], scope.value, brought.value, data?.focusedWindowId);
+  const inScope = tabsInScope(data?.tabs ?? [], scope.value, brought.value, data?.focusedWindowId);
+  const excluded = excludedOrganizeTabIds.value;
+  return excluded.size === 0 ? inScope : inScope.filter((tab) => !excluded.has(tab.id));
 });
 
 /** The proposal for what is in scope right now, before any edit. */
@@ -543,12 +602,15 @@ export async function loadSavedYouTubeDurations(): Promise<void> {
 export const focusedWindowYouTubeTabs = computed<readonly TabInfo[]>(() => {
   const data = panelData.value;
   if (data === null) return [];
+  const excluded = excludedOrganizeTabIds.value;
   const all = data.tabs.filter((tab) => !tab.incognito && tab.windowId !== NO_WINDOW);
   const windowId = data.focusedWindowId ?? (all.find((tab) => tab.active) ?? all[0])?.windowId;
   if (windowId === undefined) return [];
   return all.filter(
     (tab) =>
-      tab.windowId === windowId && isMovableTab(tab) && extractYouTubeVideoId(tabUrl(tab)) !== null,
+      tab.windowId === windowId &&
+      isMovableTab(tab, excluded) &&
+      extractYouTubeVideoId(tabUrl(tab)) !== null,
   );
 });
 
@@ -592,11 +654,12 @@ export function clearSavedAiProposal(): void {
 }
 
 /** All currently open, non-incognito tabs eligible for window organization. */
-export const movableTabs = computed<readonly TabInfo[]>(() =>
-  (panelData.value?.tabs ?? []).filter(
-    (tab) => !tab.incognito && tab.windowId !== NO_WINDOW && isMovableTab(tab),
-  ),
-);
+export const movableTabs = computed<readonly TabInfo[]>(() => {
+  const excluded = excludedOrganizeTabIds.value;
+  return (panelData.value?.tabs ?? []).filter(
+    (tab) => !tab.incognito && tab.windowId !== NO_WINDOW && isMovableTab(tab, excluded),
+  );
+});
 
 /** Content-aware signature of the currently movable tabs (empty when fewer than 2 tabs exist). */
 export const movableTabSignature = computed<string>(() => movableTabsSignature(movableTabs.value));
@@ -748,6 +811,7 @@ export async function organizeWindowsWithAi(
   const finish = async (proposal?: GroupProposal): Promise<OrganizeWindowsResult> => {
     windowWorking.value = true;
     try {
+      const excludedTabIds = await activeExcludedTabIds();
       let youTubeSort: YouTubeSortOptions | undefined;
       const currentSettings = panelData.value?.settings;
       if (currentSettings?.sortYouTubeByDuration === true) {
@@ -765,6 +829,7 @@ export async function organizeWindowsWithAi(
         focusedWindowId: request.focusedWindowId,
         proposal,
         youTubeSort,
+        excludedTabIds,
       });
       if (outcome.undo !== undefined) {
         windowOrganized.value = {
@@ -788,8 +853,9 @@ export async function organizeWindowsWithAi(
     return finish();
   }
 
+  const excludedForAi = await activeExcludedTabIds();
   const movable = (panelData.value?.tabs ?? []).filter(
-    (tab) => !tab.incognito && tab.windowId !== NO_WINDOW && isMovableTab(tab),
+    (tab) => !tab.incognito && tab.windowId !== NO_WINDOW && isMovableTab(tab, excludedForAi),
   );
   if (movable.length < 2) {
     return finish();
@@ -1090,8 +1156,10 @@ export async function saveWindowPlanGroups(
   const save = deps.save ?? savePlanAsTabGroups;
   windowGroupWorking.value = true;
   try {
+    const excludedTabIds = await activeExcludedTabIds();
     const result = await save(clusters, {
       focusedWindowId: focusedWindowId ?? panelData.value?.focusedWindowId,
+      excludedTabIds,
     });
     if (result.groups.length > 0) {
       windowGroupSaved.value = result;
@@ -1170,10 +1238,12 @@ export async function sortCurrentWindowYouTube(
       return { movedTabs: 0, videoCount: windowTabs.length, knownCount: 0 };
     }
 
+    const excludedTabIds = await activeExcludedTabIds();
     const result = await sortWindow({
       windowId: focusedWindowId ?? panelData.value?.focusedWindowId,
       order,
       durations,
+      excludedTabIds,
     });
 
     if (result.undo !== undefined) {
@@ -1250,6 +1320,8 @@ export function resetAiGrouping(): void {
   youTubeSortStatus.value = null;
   youTubeSorted.value = null;
   savedYouTubeDurations.value = {};
+  bgOpenedTabIds.value = EMPTY_ID_SET;
+  manualMovedTabIds.value = EMPTY_ID_SET;
   savedAiProposal.value = null;
   savedAiProposalSignature.value = '';
   savedAiProposalLoaded.value = false;
@@ -1310,7 +1382,10 @@ export function applyDraft(): void {
 
   edited.value = current;
   working.value = true;
-  void applyGroups(proposal, applyOptionsOf(options.value))
+  void activeExcludedTabIds()
+    .then((excludedTabIds) =>
+      applyGroups(proposal, { ...applyOptionsOf(options.value), excludedTabIds }),
+    )
     .then((result) => {
       applied.value = result;
     })

@@ -210,14 +210,14 @@ export function extractYouTubeVideoId(url: string): string | null {
   return match?.[1] ?? null;
 }
 
-/** Parses an ISO 8601 duration such as `PT5M42S` or `P1DT2H3M4S` into positive seconds. */
 export function parseIsoDurationSeconds(iso: string): number | null {
   const match = ISO_DURATION_RE.exec(iso.trim());
   if (match === null) return null;
-  const [, d, h, m, s] = match;
-  if (d === undefined && h === undefined && m === undefined && s === undefined) return null;
   const total =
-    Number(d ?? 0) * 86_400 + Number(h ?? 0) * 3_600 + Number(m ?? 0) * 60 + Number(s ?? 0);
+    Number(match[1] ?? 0) * 86_400 +
+    Number(match[2] ?? 0) * 3_600 +
+    Number(match[3] ?? 0) * 60 +
+    Number(match[4] ?? 0);
   return total > 0 ? total : null;
 }
 
@@ -278,19 +278,17 @@ export function isYouTubeDurationFresh(
   return now - entry.fetchedAt < ttl;
 }
 
-/** Drops expired entries and enforces the `YOUTUBE_CACHE_MAX` LRU cap (newest `fetchedAt` kept). */
 export function pruneYouTubeCache(
   cache: YouTubeDurationCache,
   now: number,
   maxEntries: number = YOUTUBE_CACHE_MAX,
 ): YouTubeDurationCache {
-  const fresh = Object.entries(cache)
-    .filter(([, entry]) => isYouTubeDurationFresh(entry, now))
-    .sort((a, b) => b[1].fetchedAt - a[1].fetchedAt)
-    .slice(0, maxEntries);
-  const kept: YouTubeDurationCache = {};
-  for (const [id, entry] of fresh) kept[id] = entry;
-  return kept;
+  return Object.fromEntries(
+    Object.entries(cache)
+      .filter(([, entry]) => isYouTubeDurationFresh(entry, now))
+      .sort((a, b) => b[1].fetchedAt - a[1].fetchedAt)
+      .slice(0, maxEntries),
+  );
 }
 
 /** Formats a positive duration in seconds as `m:ss` or `h:mm:ss` for compact UI display. */
@@ -302,13 +300,6 @@ export function formatVideoDuration(seconds: number): string {
   const ss = String(secs).padStart(2, '0');
   if (hours > 0) return `${hours}:${String(minutes).padStart(2, '0')}:${ss}`;
   return `${minutes}:${ss}`;
-}
-
-function durationOf(tab: TabInfo, durations: ReadonlyMap<string, number | null>): number | null {
-  const videoId = extractYouTubeVideoId(tabUrl(tab));
-  if (videoId === null) return null;
-  const value = durations.get(videoId);
-  return typeof value === 'number' && value > 0 ? value : null;
 }
 
 /**
@@ -331,8 +322,10 @@ export function sortYouTubeTabIds(
   for (let slot = 0; slot < tabIds.length; slot += 1) {
     const tabId = tabIds[slot] as number;
     const tab = byId.get(tabId);
-    if (tab === undefined || extractYouTubeVideoId(tabUrl(tab)) === null) continue;
-    const entry = { slot, tabId, seconds: durationOf(tab, durations) };
+    const videoId = tab === undefined ? null : extractYouTubeVideoId(tabUrl(tab));
+    if (tab === undefined || videoId === null) continue;
+    const raw = durations.get(videoId);
+    const entry = { slot, tabId, seconds: typeof raw === 'number' && raw > 0 ? raw : null };
     const list = slotsByGroup.get(tab.groupId);
     if (list === undefined) slotsByGroup.set(tab.groupId, [entry]);
     else list.push(entry);
@@ -343,17 +336,15 @@ export function sortYouTubeTabIds(
     // Skip reordering when no video in this slice has a known duration.
     if (!entries.some((entry) => entry.seconds !== null)) continue;
 
-    const sorted = [...entries].sort((left, right) => {
-      if (left.seconds !== null && right.seconds !== null) {
-        if (left.seconds !== right.seconds) {
-          return order === 'asc' ? left.seconds - right.seconds : right.seconds - left.seconds;
-        }
-        return left.slot - right.slot;
-      }
-      if (left.seconds !== null) return -1;
-      if (right.seconds !== null) return 1;
-      return left.slot - right.slot;
-    });
+    const sorted = [...entries].sort((l, r) =>
+      l.seconds !== null && r.seconds !== null
+        ? (order === 'asc' ? l.seconds - r.seconds : r.seconds - l.seconds) || l.slot - r.slot
+        : l.seconds !== null
+          ? -1
+          : r.seconds !== null
+            ? 1
+            : l.slot - r.slot,
+    );
 
     for (let i = 0; i < entries.length; i += 1) {
       result[entries[i]!.slot] = sorted[i]!.tabId;
@@ -380,41 +371,22 @@ export function planAnchorMoves(
   pinnedCount: number,
 ): PlannedTabMove[] {
   const live = [...liveIds];
-  const fixed: number[] = [];
-  const placements: { readonly tabId: number; readonly fixedBefore: number }[] = [];
-  for (const id of desiredIds) {
-    if (movingSet.has(id)) {
-      placements.push({ tabId: id, fixedBefore: fixed.length });
-    } else {
-      fixed.push(id);
-    }
-  }
-
   const moves: PlannedTabMove[] = [];
-  for (let i = 0; i < placements.length; i += 1) {
-    const current = placements[i]!;
-    const prev = i > 0 ? placements[i - 1]! : undefined;
-    const curIdx = live.indexOf(current.tabId);
-    if (curIdx === -1) continue;
-
-    let finalIdx: number;
-    if (prev !== undefined && current.fixedBefore === prev.fixedBefore) {
-      const anchorIdx = live.indexOf(prev.tabId);
-      finalIdx = curIdx < anchorIdx ? anchorIdx : anchorIdx + 1;
-    } else if (current.fixedBefore === 0) {
-      finalIdx = 0;
-    } else {
-      const anchorIdx = live.indexOf(fixed[current.fixedBefore - 1]!);
-      finalIdx = curIdx < anchorIdx ? anchorIdx : anchorIdx + 1;
+  let anchorId: number | undefined;
+  for (const id of desiredIds) {
+    const cur = live.indexOf(id);
+    if (cur === -1) continue;
+    if (movingSet.has(id)) {
+      const anchor = anchorId === undefined ? -1 : live.indexOf(anchorId);
+      const target = cur < anchor ? anchor : anchor + 1;
+      if (cur !== target) {
+        moves.push({ tabId: id, index: pinnedCount + target });
+        live.splice(cur, 1);
+        live.splice(target, 0, id);
+      }
     }
-
-    if (curIdx !== finalIdx) {
-      moves.push({ tabId: current.tabId, index: pinnedCount + finalIdx });
-      live.splice(curIdx, 1);
-      live.splice(finalIdx, 0, current.tabId);
-    }
+    anchorId = id;
   }
-
   return moves;
 }
 

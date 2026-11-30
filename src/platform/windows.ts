@@ -34,6 +34,7 @@ import {
   type YouTubeDurationOrder,
 } from '../core/types';
 import { planAnchorMoves, planYouTubeSlotMoves, sortYouTubeTabIds } from '../core/youtube';
+import { withExtensionMoves } from './storage';
 import { asTabInfos, attempt, NO_WINDOW, retryBatch, type BrowserTab } from './tabs';
 
 /** Shared clustering options used by background window/AI batching and window organization. */
@@ -52,8 +53,8 @@ export const ORGANIZE_CLUSTER_OPTIONS = {
  * - never browser-internal or extension pages (`chrome://extensions`, `chrome://settings`, non-suspender `chrome-extension://`)
  * - never OAuth / sign-in pages (`isAuthUrl`) which often open in dedicated popup windows
  */
-export function isMovableTab(tab: TabInfo): boolean {
-  if (tab.pinned) return false;
+export function isMovableTab(tab: TabInfo, excludedTabIds?: ReadonlySet<number>): boolean {
+  if (tab.pinned || excludedTabIds?.has(tab.id)) return false;
   const url = tabUrl(tab);
   if (url === '' || isBlankUrl(url) || isAuthUrl(url)) return false;
   const lower = url.toLowerCase();
@@ -87,10 +88,9 @@ function validSignatureIds(
 ): Set<number> | null {
   const savedLines = new Set(savedSignature.split('\n').filter((line) => line.includes('\t')));
   if (savedLines.size === 0) return null;
-  const validIds = new Set<number>();
-  for (const tab of movable) {
-    if (savedLines.has(tabSignatureEntry(tab))) validIds.add(tab.id);
-  }
+  const validIds = new Set(
+    movable.filter((tab) => savedLines.has(tabSignatureEntry(tab))).map((tab) => tab.id),
+  );
   return validIds.size === 0 ? null : validIds;
 }
 
@@ -223,6 +223,8 @@ export interface OrganizeWindowsOptions {
   readonly proposalSignature?: string;
   /** Optional YouTube video duration sorting applied within each cluster / window bucket. */
   readonly youTubeSort?: YouTubeSortOptions;
+  /** Optional tab IDs to leave completely untouched in place (e.g. background-opened Ctrl+click tabs). */
+  readonly excludedTabIds?: ReadonlySet<number>;
   readonly api?: WindowsOrganizeApi;
 }
 
@@ -258,8 +260,11 @@ async function ungroupIds(api: WindowsOrganizeApi, groupedIds: readonly number[]
   return groupedIds.length;
 }
 
-function countPinned(allTabs: readonly TabInfo[], windowId: number): number {
-  return allTabs.filter((tab) => tab.windowId === windowId && tab.pinned).length;
+async function queryNormalTabs(api: WindowsOrganizeApi): Promise<TabInfo[] | null> {
+  const queried = await attempt(() => api.tabs.query({}));
+  return queried.ok
+    ? asTabInfos(queried.value).filter((tab) => !tab.incognito && tab.windowId !== NO_WINDOW)
+    : null;
 }
 
 /**
@@ -276,8 +281,8 @@ export async function ungroupAllOpenTabs(api: WindowsOrganizeApi = defaultApi())
 }
 
 /** Whether `tab` is eligible for window-level moves: movable and not inside a native tab group. */
-function isUngroupedMovable(tab: TabInfo): boolean {
-  return tab.groupId === NO_GROUP_ID && isMovableTab(tab);
+function isUngroupedMovable(tab: TabInfo, excludedTabIds?: ReadonlySet<number>): boolean {
+  return tab.groupId === NO_GROUP_ID && isMovableTab(tab, excludedTabIds);
 }
 
 /**
@@ -296,11 +301,11 @@ export async function organizeWindows(
 
   const queried = await attempt(() => api.tabs.query({}));
   if (!queried.ok) return empty;
-
   const allTabs = asTabInfos(queried.value).filter(
     (tab) => !tab.incognito && tab.windowId !== NO_WINDOW,
   );
-  const movable = allTabs.filter(isUngroupedMovable);
+  const excluded = options.excludedTabIds;
+  const movable = allTabs.filter((tab) => isUngroupedMovable(tab, excluded));
   if (movable.length === 0) return empty;
   const snapshot: OrganizeWindowsSnapshot = {
     tabs: [...movable]
@@ -312,26 +317,10 @@ export async function organizeWindows(
   const result =
     options.windowMode === 'merge-windows'
       ? {
-          movedTabs: await mergeAndSortIntoOneWindow(
-            allTabs,
-            options.clusterMode,
-            options.focusedWindowId,
-            options.proposal,
-            options.proposalSignature,
-            options.youTubeSort,
-            api,
-          ),
+          movedTabs: await mergeAndSortIntoOneWindow(allTabs, movable, options, api),
           windowsCount: 1,
         }
-      : await splitIntoThematicWindows(
-          allTabs,
-          options.clusterMode,
-          options.focusedWindowId,
-          options.proposal,
-          options.proposalSignature,
-          options.youTubeSort,
-          api,
-        );
+      : await splitIntoThematicWindows(allTabs, movable, options, api);
   return { ...result, ungroupedTabs: 0, ...(result.movedTabs > 0 ? { undo: snapshot } : {}) };
 }
 
@@ -339,6 +328,8 @@ export interface SortWindowYouTubeOptions {
   readonly windowId?: number;
   readonly order: YouTubeDurationOrder;
   readonly durations: ReadonlyMap<string, number | null>;
+  /** Optional tab IDs to leave untouched in place (e.g. background-opened Ctrl+click tabs). */
+  readonly excludedTabIds?: ReadonlySet<number>;
   readonly api?: WindowsOrganizeApi;
 }
 
@@ -358,13 +349,9 @@ export async function sortWindowYouTubeTabs(
   options: SortWindowYouTubeOptions,
 ): Promise<SortWindowYouTubeResult> {
   const api = options.api ?? defaultApi();
-  const queried = await attempt(() => api.tabs.query({}));
-  if (!queried.ok) return { movedTabs: 0, videoCount: 0, knownCount: 0 };
-
-  const allTabs = asTabInfos(queried.value).filter(
-    (tab) => !tab.incognito && tab.windowId !== NO_WINDOW,
-  );
-  if (allTabs.length === 0) return { movedTabs: 0, videoCount: 0, knownCount: 0 };
+  const allTabs = await queryNormalTabs(api);
+  if (allTabs === null || allTabs.length === 0)
+    return { movedTabs: 0, videoCount: 0, knownCount: 0 };
 
   let targetWindowId = options.windowId;
   if (targetWindowId === undefined && typeof api.windows.getLastFocused === 'function') {
@@ -378,7 +365,7 @@ export async function sortWindowYouTubeTabs(
   const windowTabs = allTabs
     .filter((tab) => tab.windowId === targetWindowId)
     .sort((a, b) => a.index - b.index);
-  const movable = windowTabs.filter(isMovableTab);
+  const movable = windowTabs.filter((tab) => isMovableTab(tab, options.excludedTabIds));
   const movableIds = new Set(movable.map((tab) => tab.id));
   const plan = planYouTubeSlotMoves(windowTabs, movableIds, options.durations, options.order);
   if (plan.moves.length === 0) {
@@ -398,14 +385,7 @@ export async function sortWindowYouTubeTabs(
     inPlaceRestore: { windowId: targetWindowId, order: nonPinnedOrder, movingIds },
   };
 
-  let movedTabs = 0;
-  for (const move of plan.moves) {
-    const ok = await attempt(() =>
-      api.tabs.move(move.tabId, { windowId: targetWindowId, index: move.index }),
-    );
-    if (ok.ok) movedTabs += 1;
-  }
-
+  const movedTabs = await withExtensionMoves(() => applyMoves(api, targetWindowId, plan.moves));
   return movedTabs > 0
     ? { movedTabs, videoCount: plan.videoCount, knownCount: plan.knownCount, undo: snapshot }
     : { movedTabs: 0, videoCount: plan.videoCount, knownCount: plan.knownCount };
@@ -421,12 +401,8 @@ export async function undoOrganizeWindows(
   snapshot: OrganizeWindowsSnapshot,
   api: WindowsOrganizeApi = defaultApi(),
 ): Promise<number> {
-  const queried = await attempt(() => api.tabs.query({}));
-  if (!queried.ok) return 0;
-
-  const liveTabs = asTabInfos(queried.value).filter(
-    (tab) => !tab.incognito && tab.windowId !== NO_WINDOW,
-  );
+  const liveTabs = await queryNormalTabs(api);
+  if (liveTabs === null) return 0;
   const liveById = new Map(liveTabs.map((tab) => [tab.id, tab]));
   const liveWindowIds = new Set(liveTabs.map((tab) => tab.windowId));
 
@@ -437,8 +413,8 @@ export async function undoOrganizeWindows(
     const winTabs = liveTabs
       .filter((tab) => tab.windowId === inPlace.windowId)
       .sort((a, b) => a.index - b.index);
-    const pinnedCount = winTabs.filter((tab) => tab.pinned).length;
     const liveIds = winTabs.filter((tab) => !tab.pinned).map((tab) => tab.id);
+    const pinnedCount = winTabs.length - liveIds.length;
     const liveSet = new Set(liveIds);
     const savedSet = new Set(inPlace.order);
     const desiredIds = [
@@ -447,14 +423,9 @@ export async function undoOrganizeWindows(
     ];
     const movingSet = new Set(inPlace.movingIds.filter((id) => liveSet.has(id)));
     const restoreMoves = planAnchorMoves(liveIds, desiredIds, movingSet, pinnedCount);
-    let restored = 0;
-    for (const move of restoreMoves) {
-      const ok = await attempt(() =>
-        api.tabs.move(move.tabId, { windowId: inPlace.windowId, index: move.index }),
-      );
-      if (ok.ok) restored += 1;
-    }
-    return restored;
+    return restoreMoves.length === 0
+      ? 0
+      : withExtensionMoves(() => applyMoves(api, inPlace.windowId, restoreMoves));
   }
 
   const byOrigWindow = new Map<number, WindowTabSnapshot[]>();
@@ -474,43 +445,39 @@ export async function undoOrganizeWindows(
     if (leftAlive !== rightAlive) return leftAlive - rightAlive;
     return leftId - rightId;
   });
+  if (entries.length === 0) return 0;
 
-  let restored = 0;
-  for (const [origWindowId, tabs] of entries) {
-    tabs.sort((a, b) => a.index - b.index);
-    const [first, ...rest] = tabs;
-    if (first === undefined) continue;
+  const restored = await withExtensionMoves(async () => {
+    let count = 0;
+    for (const [origWindowId, tabs] of entries) {
+      tabs.sort((a, b) => a.index - b.index);
+      const [first, ...rest] = tabs;
+      if (first === undefined) continue;
 
-    if (!liveWindowIds.has(origWindowId)) {
-      const created = await attempt(() =>
-        api.windows.create({
-          tabId: first.tabId,
-          focused: origWindowId === snapshot.focusedWindowId,
-        }),
-      );
-      const newWindowId = created.ok ? created.value?.id : undefined;
-      if (newWindowId === undefined) continue;
-      restored += 1;
-      let idx = 1;
-      for (const tab of rest) {
-        const moved = await attempt(() =>
-          api.tabs.move(tab.tabId, { windowId: newWindowId, index: idx }),
+      if (!liveWindowIds.has(origWindowId)) {
+        const created = await attempt(() =>
+          api.windows.create({
+            tabId: first.tabId,
+            focused: origWindowId === snapshot.focusedWindowId,
+          }),
         );
-        if (moved.ok) {
-          restored += 1;
-          idx += 1;
-        }
+        const newWindowId = created.ok ? created.value?.id : undefined;
+        if (newWindowId === undefined) continue;
+        count +=
+          1 +
+          (await moveSequence(
+            api,
+            rest.map((tab) => tab.tabId),
+            newWindowId,
+            1,
+          ));
+        continue;
       }
-      continue;
-    }
 
-    for (const tab of tabs) {
-      const moved = await attempt(() =>
-        api.tabs.move(tab.tabId, { windowId: origWindowId, index: tab.index }),
-      );
-      if (moved.ok) restored += 1;
+      count += await applyMoves(api, origWindowId, tabs);
     }
-  }
+    return count;
+  });
 
   if (typeof api.tabs.update === 'function') {
     for (const entry of snapshot.tabs) {
@@ -526,9 +493,10 @@ function isWindowOrdered(
   allTabs: readonly TabInfo[],
   windowId: number,
   desired: readonly number[],
+  excluded?: ReadonlySet<number>,
 ): boolean {
   const current = allTabs
-    .filter((tab) => tab.windowId === windowId && isUngroupedMovable(tab))
+    .filter((tab) => tab.windowId === windowId && isUngroupedMovable(tab, excluded))
     .sort((a, b) => a.index - b.index)
     .map((tab) => tab.id);
   return current.length === desired.length && current.every((id, i) => id === desired[i]);
@@ -541,70 +509,50 @@ function isWindowOrdered(
  */
 async function mergeAndSortIntoOneWindow(
   allTabs: readonly TabInfo[],
-  clusterMode: ClusterMode,
-  focusedWindowId: number | undefined,
-  precomputed: GroupProposal | undefined,
-  proposalSignature: string | undefined,
-  youTubeSort: YouTubeSortOptions | undefined,
+  movable: readonly TabInfo[],
+  options: OrganizeWindowsOptions,
   api: WindowsOrganizeApi,
 ): Promise<number> {
-  const movable = allTabs.filter(isUngroupedMovable);
-  if (movable.length === 0) return 0;
-
+  const { focusedWindowId, excludedTabIds: excluded } = options;
   const windowCounts = new Map<number, number>();
   for (const tab of allTabs) {
-    if (tab.groupId !== NO_GROUP_ID) continue;
-    windowCounts.set(tab.windowId, (windowCounts.get(tab.windowId) ?? 0) + 1);
+    if (tab.groupId === NO_GROUP_ID) {
+      windowCounts.set(tab.windowId, (windowCounts.get(tab.windowId) ?? 0) + 1);
+    }
   }
 
   // Always merge into the primary window (the one with the most ungrouped tabs, breaking ties in
   // favour of `focusedWindowId`), so opening a small 1-tab window never pulls 20 tabs out of the
   // main window and dedicated grouped-tab windows are not hijacked.
-  let targetWindowId: number | undefined;
-  let bestCount = -1;
-  for (const [id, count] of windowCounts) {
-    if (
-      count > bestCount ||
-      (count === bestCount &&
-        targetWindowId !== undefined &&
-        (id === focusedWindowId || (targetWindowId !== focusedWindowId && id < targetWindowId)))
-    ) {
-      bestCount = count;
-      targetWindowId = id;
-    }
-  }
+  const targetWindowId = [...windowCounts.entries()].sort(
+    ([aId, aC], [bId, bC]) =>
+      bC - aC || (bId === focusedWindowId ? 1 : aId === focusedWindowId ? -1 : aId - bId),
+  )[0]?.[0];
   if (targetWindowId === undefined) return 0;
 
-  const pinnedInTarget = countPinned(allTabs, targetWindowId);
   const targetHasGroups = allTabs.some(
     (tab) => tab.windowId === targetWindowId && tab.groupId !== NO_GROUP_ID,
   );
 
-  const sortedIds = orderedTabIds(
-    movable,
-    clusterMode,
-    targetWindowId,
-    precomputed,
-    proposalSignature,
-    youTubeSort,
-  );
+  const sortedIds = orderedTabIds(movable, targetWindowId, options);
 
-  if (isWindowOrdered(allTabs, targetWindowId, sortedIds)) {
+  if (isWindowOrdered(allTabs, targetWindowId, sortedIds, excluded)) {
     return 0;
   }
 
   const byId = new Map(movable.map((tab) => [tab.id, tab]));
   // When `targetWindowId` contains native tab groups, append sorted ungrouped tabs to the end
   // (`index: -1`) in order so no ungrouped tab ever crosses a native group boundary on Chrome or Firefox.
-  let moved = 0;
-  if (targetHasGroups) {
-    for (const tabId of sortedIds) {
-      const ok = await attempt(() => api.tabs.move(tabId, { windowId: targetWindowId, index: -1 }));
-      if (ok.ok) moved += 1;
+  const moved = await withExtensionMoves(async () => {
+    if (!targetHasGroups) {
+      return moveIntoWindow(api, sortedIds, targetWindowId, allTabs, byId, excluded);
     }
-  } else {
-    moved = await moveSequence(api, sortedIds, targetWindowId, pinnedInTarget, byId);
-  }
+    let count = 0;
+    for (const tabId of sortedIds) {
+      if (await moveTabTo(api, tabId, targetWindowId, -1)) count += 1;
+    }
+    return count;
+  });
 
   // If the user was looking at an active tab in a secondary window that just got merged into
   // `targetWindowId`, keep that tab active in `targetWindowId` so their current page stays on screen.
@@ -674,15 +622,18 @@ export function partitionUngroupedBySite(
  */
 async function splitIntoThematicWindows(
   allTabs: readonly TabInfo[],
-  clusterMode: ClusterMode,
-  focusedWindowId: number | undefined,
-  precomputed: GroupProposal | undefined,
-  proposalSignature: string | undefined,
-  youTubeSort: YouTubeSortOptions | undefined,
+  movable: readonly TabInfo[],
+  options: OrganizeWindowsOptions,
   api: WindowsOrganizeApi,
 ): Promise<{ readonly movedTabs: number; readonly windowsCount: number }> {
-  const movable = allTabs.filter(isUngroupedMovable);
-  if (movable.length === 0) return { movedTabs: 0, windowsCount: 1 };
+  const {
+    clusterMode,
+    focusedWindowId,
+    proposal: precomputed,
+    proposalSignature,
+    youTubeSort,
+    excludedTabIds: excluded,
+  } = options;
 
   const proposal = resolveWindowProposal(movable, clusterMode, 1, precomputed, proposalSignature);
 
@@ -713,13 +664,12 @@ async function splitIntoThematicWindows(
   if (buckets.length === 0) return { movedTabs: 0, windowsCount: 1 };
 
   // Never hijack windows holding native tab groups, browser-internal pages, or OAuth popups.
-  const groupedWindows = new Set(
+  const usedWindows = new Set(
     allTabs.filter((tab) => tab.groupId !== NO_GROUP_ID).map((tab) => tab.windowId),
   );
   const existingWindows = [...new Set(movable.map((tab) => tab.windowId))].filter(
-    (windowId) => !groupedWindows.has(windowId),
+    (windowId) => !usedWindows.has(windowId),
   );
-  const usedWindows = new Set<number>(groupedWindows);
 
   const focusedActiveId =
     focusedWindowId === undefined
@@ -730,13 +680,10 @@ async function splitIntoThematicWindows(
   // window (when that window is not reserved by a native tab group), so the user's current
   // cluster stays in their active window.
   const focusedBucketIndex =
-    focusedActiveId === undefined ||
-    (focusedWindowId !== undefined && groupedWindows.has(focusedWindowId))
+    focusedActiveId === undefined || usedWindows.has(focusedWindowId!)
       ? -1
       : buckets.findIndex((tabIds) => tabIds.includes(focusedActiveId));
-  if (focusedBucketIndex >= 0 && focusedWindowId !== undefined) {
-    usedWindows.add(focusedWindowId);
-  }
+  if (focusedBucketIndex >= 0) usedWindows.add(focusedWindowId!);
 
   const assignments: { tabIds: readonly number[]; windowId: number | null }[] = buckets.map(
     (tabIds, index) => {
@@ -780,36 +727,107 @@ async function splitIntoThematicWindows(
     return newWinId === null ? 0 : 1 + (await moveSequence(api, restIds, newWinId, 1));
   };
 
-  let movedTabs = 0;
-  for (const slot of assignments) {
-    // Filter out the currently active tab of the focused window if this slot would move it
-    // into a different unfocused window, so we never yank a tab out from under the user.
-    const safeTabIds = slot.tabIds.filter(
-      (tabId) =>
-        byId.has(tabId) && !(slot.windowId !== focusedWindowId && tabId === focusedActiveId),
+  const todo = assignments
+    .map((slot) => ({
+      windowId: slot.windowId,
+      ids: slot.tabIds.filter(
+        (id) => byId.has(id) && !(slot.windowId !== focusedWindowId && id === focusedActiveId),
+      ),
+    }))
+    .filter(
+      (s) =>
+        s.ids.length > 0 &&
+        (s.windowId === null || !isWindowOrdered(allTabs, s.windowId, s.ids, excluded)),
     );
-    const [firstId, ...restIds] = safeTabIds;
-    if (firstId === undefined) continue;
+  if (todo.length === 0) return { movedTabs: 0, windowsCount: assignments.length };
 
-    if (slot.windowId === null) {
-      movedTabs += await createBucketWindow(firstId, restIds);
-      continue;
+  const movedTabs = await withExtensionMoves(async () => {
+    let count = 0;
+    for (const { windowId, ids } of todo) {
+      const [firstId, ...restIds] = ids as [number, ...number[]];
+      if (windowId === null) {
+        count += await createBucketWindow(firstId, restIds);
+        continue;
+      }
+      const moved = await moveIntoWindow(api, ids, windowId, allTabs, byId, excluded);
+      count +=
+        moved === 0 && ids.some((id) => byId.get(id)?.windowId !== windowId)
+          ? await createBucketWindow(firstId, restIds)
+          : moved;
     }
-
-    const existingWindowId = slot.windowId;
-    if (isWindowOrdered(allTabs, existingWindowId, safeTabIds)) continue;
-
-    const pinnedCount = countPinned(allTabs, existingWindowId);
-    const moved = await moveSequence(api, safeTabIds, existingWindowId, pinnedCount, byId);
-    // If an earlier slot drained every tab out of `existingWindowId`, Chrome auto-closed that
-    // window so all moves into it failed; create a dedicated window instead of stranding tabs.
-    movedTabs +=
-      moved === 0 && safeTabIds.some((id) => byId.get(id)?.windowId !== existingWindowId)
-        ? await createBucketWindow(firstId, restIds)
-        : moved;
-  }
+    return count;
+  });
 
   return { movedTabs, windowsCount: assignments.length };
+}
+
+async function moveTabTo(
+  api: WindowsOrganizeApi,
+  tabId: number,
+  windowId: number,
+  index: number,
+): Promise<boolean> {
+  return (await attempt(() => api.tabs.move(tabId, { windowId, index }))).ok;
+}
+
+async function applyMoves(
+  api: WindowsOrganizeApi,
+  windowId: number,
+  moves: readonly { readonly tabId: number; readonly index: number }[],
+): Promise<number> {
+  let moved = 0;
+  for (const move of moves) {
+    if (await moveTabTo(api, move.tabId, windowId, move.index)) moved += 1;
+  }
+  return moved;
+}
+
+/**
+ * Places `tabIds` into `windowId` in order, using slot-preserving anchor moves when `windowId`
+ * holds excluded/background-opened tabs so fixed tabs keep their exact strip positions.
+ */
+async function moveIntoWindow(
+  api: WindowsOrganizeApi,
+  tabIds: readonly number[],
+  windowId: number,
+  allTabs: readonly TabInfo[],
+  byId: ReadonlyMap<number, TabInfo>,
+  excluded: ReadonlySet<number> | undefined,
+): Promise<number> {
+  if (
+    !excluded?.size ||
+    !allTabs.some((t) => t.windowId === windowId && !t.pinned && excluded.has(t.id))
+  ) {
+    const pinned = allTabs.filter((tab) => tab.windowId === windowId && tab.pinned).length;
+    return moveSequence(api, tabIds, windowId, pinned, byId);
+  }
+  const fresh = await attempt(() => api.tabs.query({ windowId }));
+  const winTabs = (fresh.ok ? asTabInfos(fresh.value) : allTabs).filter(
+    (tab) => tab.windowId === windowId,
+  );
+  const nonPinned = winTabs
+    .filter((tab) => !tab.pinned)
+    .sort((a, b) => a.index - b.index)
+    .map((tab) => tab.id);
+  const pinnedCount = winTabs.length - nonPinned.length;
+  const ready = new Set<number>();
+  let moved = 0;
+
+  for (const tabId of tabIds) {
+    if (!nonPinned.includes(tabId)) {
+      if (!(await moveTabTo(api, tabId, windowId, -1))) continue;
+      moved += 1;
+      nonPinned.push(tabId);
+    }
+    ready.add(tabId);
+  }
+
+  const iter = ready.values();
+  const desired = nonPinned.map((id) => (ready.has(id) ? iter.next().value! : id));
+  for (const m of planAnchorMoves(nonPinned, desired, ready, pinnedCount)) {
+    if (await moveTabTo(api, m.tabId, windowId, m.index)) moved += 1;
+  }
+  return moved;
 }
 
 async function moveSequence(
@@ -819,8 +837,6 @@ async function moveSequence(
   startIndex: number,
   currentById?: ReadonlyMap<number, TabInfo>,
 ): Promise<number> {
-  // Skip any leading prefix of tabs that are already sitting at their exact target indices in
-  // `windowId`, so placing 1 new tab into an already-sorted 20-tab window costs 1 move, not 21.
   let offset = 0;
   if (currentById !== undefined) {
     while (offset < tabIds.length) {
@@ -838,9 +854,7 @@ async function moveSequence(
   let moved = 0;
   let idx = startIndex + offset;
   for (let i = offset; i < tabIds.length; i += 1) {
-    const tabId = tabIds[i] as number;
-    const ok = await attempt(() => api.tabs.move(tabId, { windowId, index: idx }));
-    if (ok.ok) {
+    if (await moveTabTo(api, tabIds[i] as number, windowId, idx)) {
       moved += 1;
       idx += 1;
     }
@@ -955,23 +969,21 @@ function resolveWindowProposal(
  */
 function orderedTabIds(
   tabs: readonly TabInfo[],
-  clusterMode: ClusterMode,
   virtualWindowId: number,
-  precomputed: GroupProposal | undefined,
-  proposalSignature?: string,
-  youTubeSort?: YouTubeSortOptions,
+  options: OrganizeWindowsOptions,
 ): readonly number[] {
   const proposal = resolveWindowProposal(
     tabs,
-    clusterMode,
+    options.clusterMode,
     virtualWindowId,
-    precomputed,
-    proposalSignature,
+    options.proposal,
+    options.proposalSignature,
   );
   const byId = new Map(tabs.map((tab) => [tab.id, tab]));
   const ungrouped = sortBySite(proposal.ungrouped, byId);
-  if (youTubeSort === undefined) return [...proposal.groups.flat(), ...ungrouped];
+  const yt = options.youTubeSort;
+  if (yt === undefined) return [...proposal.groups.flat(), ...ungrouped];
   const orderGroup = (ids: readonly number[]) =>
-    sortYouTubeTabIds(ids, byId, youTubeSort.durations, youTubeSort.order);
+    sortYouTubeTabIds(ids, byId, yt.durations, yt.order);
   return [...proposal.groups.flatMap(orderGroup), ...orderGroup(ungrouped)];
 }

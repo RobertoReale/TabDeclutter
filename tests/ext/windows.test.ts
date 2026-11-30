@@ -7,6 +7,7 @@ import { isSafeToAutoClose } from '../../src/entrypoints/background/autopilot';
 import type { BrowserTab } from '../../src/platform/tabs';
 import {
   organizeWindows,
+  sortWindowYouTubeTabs,
   undoOrganizeWindows,
   ungroupAllOpenTabs,
   type WindowsOrganizeApi,
@@ -1244,5 +1245,239 @@ describe('autopilot safety guardrails (isSafeToAutoClose)', () => {
         staleMs,
       ),
     ).toBe(false);
+  });
+});
+
+/** Splice-accurate multi-window strip stub matching Chrome/Firefox `tabs.move` semantics. */
+function spliceFakeApi(initialTabs: BrowserTab[]) {
+  const strips = new Map<number, BrowserTab[]>();
+  const moves: { tabId: number; windowId?: number; index: number }[] = [];
+  let nextWindowId = 10;
+
+  for (const tab of initialTabs) {
+    const win = tab.windowId ?? 1;
+    const list = strips.get(win) ?? [];
+    list.push({ ...tab, windowId: win });
+    strips.set(win, list);
+  }
+  for (const list of strips.values()) {
+    list.sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+  }
+
+  const find = (tabId: number): { win: number; idx: number; tab: BrowserTab } | undefined => {
+    for (const [win, list] of strips) {
+      const idx = list.findIndex((t) => t.id === tabId);
+      if (idx >= 0) return { win, idx, tab: list[idx]! };
+    }
+    return undefined;
+  };
+
+  const snapshot = (): BrowserTab[] => {
+    const out: BrowserTab[] = [];
+    for (const [win, list] of strips) {
+      list.forEach((tab, index) => {
+        out.push({ ...tab, windowId: win, index });
+      });
+    }
+    return out;
+  };
+
+  const api: WindowsOrganizeApi = {
+    tabs: {
+      query: async () => snapshot(),
+      move: async (tabId, props) => {
+        moves.push({ tabId, ...props });
+        const located = find(tabId);
+        if (located === undefined) throw new Error('No tab');
+        const fromList = strips.get(located.win)!;
+        fromList.splice(located.idx, 1);
+        const targetWin = props.windowId ?? located.win;
+        if (fromList.length === 0 && targetWin !== located.win) strips.delete(located.win);
+        const toList = strips.get(targetWin) ?? [];
+        strips.set(targetWin, toList);
+        located.tab.windowId = targetWin;
+        const targetIdx =
+          props.index < 0 ? toList.length : Math.min(Math.max(props.index, 0), toList.length);
+        toList.splice(targetIdx, 0, located.tab);
+      },
+    },
+    windows: {
+      create: async (props) => {
+        const windowId = nextWindowId++;
+        const list: BrowserTab[] = [];
+        strips.set(windowId, list);
+        if (props.tabId !== undefined) {
+          const located = find(props.tabId);
+          if (located !== undefined) {
+            const fromList = strips.get(located.win)!;
+            fromList.splice(located.idx, 1);
+            if (fromList.length === 0) strips.delete(located.win);
+            located.tab.windowId = windowId;
+            list.push(located.tab);
+          }
+        }
+        return { id: windowId };
+      },
+    },
+  };
+
+  return {
+    api,
+    moves,
+    orderOf: (windowId: number) => (strips.get(windowId) ?? []).map((t) => t.id),
+    windowOf: (tabId: number) => find(tabId)?.win,
+  };
+}
+
+describe('excludedTabIds (background-opened Ctrl+click tabs)', () => {
+  it('keeps an excluded tab anchored at its exact slot during merge-windows (single + cross-window) and makes 0 moves on resweep', async () => {
+    const fake = spliceFakeApi([
+      {
+        id: 99,
+        windowId: 1,
+        index: 0,
+        url: 'https://mail.google.com/',
+        title: 'Gmail',
+        pinned: true,
+      },
+      {
+        id: 1,
+        windowId: 1,
+        index: 1,
+        url: 'https://github.com/a',
+        title: 'GitHub A',
+        active: true,
+      },
+      {
+        id: 5,
+        windowId: 1,
+        index: 2,
+        url: 'https://en.wikipedia.org/wiki/Ctrl',
+        title: 'Ctrl+click tab',
+      },
+      { id: 2, windowId: 1, index: 3, url: 'https://youtube.com/watch?v=1', title: 'Video 1' },
+      { id: 3, windowId: 1, index: 4, url: 'https://github.com/b', title: 'GitHub B' },
+      { id: 4, windowId: 2, index: 0, url: 'https://github.com/c', title: 'GitHub C' },
+    ]);
+
+    const excluded = new Set([5]);
+    const first = await organizeWindows({
+      windowMode: 'merge-windows',
+      clusterMode: 'site',
+      useTabGroups: false,
+      focusedWindowId: 1,
+      excludedTabIds: excluded,
+      api: fake.api,
+    });
+
+    expect(first.movedTabs).toBeGreaterThan(0);
+    // Excluded tab 5 was never passed to `tabs.move` and kept its exact index (2) right next to tab 1.
+    expect(fake.moves.some((m) => m.tabId === 5)).toBe(false);
+    expect(fake.orderOf(1)).toEqual([99, 1, 5, 3, 4, 2]);
+    // Undo snapshot never includes the excluded tab either.
+    expect(first.undo?.tabs.some((t) => t.tabId === 5)).toBe(false);
+
+    // A second sweep sees the window is already ordered and issues zero moves.
+    const beforeCount = fake.moves.length;
+    const second = await organizeWindows({
+      windowMode: 'merge-windows',
+      clusterMode: 'site',
+      useTabGroups: false,
+      focusedWindowId: 1,
+      excludedTabIds: excluded,
+      api: fake.api,
+    });
+    expect(second.movedTabs).toBe(0);
+    expect(fake.moves.length).toBe(beforeCount);
+  });
+
+  it('keeps an excluded tab in its original window and slot in split-windows even when its site belongs to another window', async () => {
+    const fake = spliceFakeApi([
+      {
+        id: 1,
+        windowId: 1,
+        index: 0,
+        url: 'https://youtube.com/watch?v=1',
+        title: 'YT 1',
+        active: true,
+      },
+      { id: 5, windowId: 1, index: 1, url: 'https://github.com/ctrl-opened', title: 'GitHub Ctrl' },
+      { id: 3, windowId: 1, index: 2, url: 'https://github.com/a', title: 'GitHub A' },
+      { id: 2, windowId: 1, index: 3, url: 'https://youtube.com/watch?v=2', title: 'YT 2' },
+      { id: 4, windowId: 2, index: 0, url: 'https://github.com/b', title: 'GitHub B' },
+      { id: 6, windowId: 2, index: 1, url: 'https://youtube.com/watch?v=3', title: 'YT 3' },
+      { id: 7, windowId: 3, index: 0, url: 'https://docs.example/solo-ctrl', title: 'Solo Ctrl' },
+    ]);
+
+    const excluded = new Set([5, 7]);
+    await organizeWindows({
+      windowMode: 'split-windows',
+      clusterMode: 'site',
+      useTabGroups: false,
+      focusedWindowId: 1,
+      excludedTabIds: excluded,
+      api: fake.api,
+    });
+
+    // Neither excluded tab was ever moved.
+    expect(fake.moves.some((m) => m.tabId === 5 || m.tabId === 7)).toBe(false);
+    // Tab 5 stayed in window 1 at index 1 (right beside YT 1), while GitHub A & B moved to window 2.
+    expect(fake.orderOf(1)).toEqual([1, 5, 2, 6]);
+    expect(fake.windowOf(3)).toBe(fake.windowOf(4));
+    expect(fake.windowOf(3)).not.toBe(1);
+    // Window 3 (holding only excluded tab 7) was never hijacked.
+    expect(fake.orderOf(3)).toEqual([7]);
+  });
+
+  it('leaves excluded YouTube tabs in place during sortWindowYouTubeTabs', async () => {
+    const fake = spliceFakeApi([
+      {
+        id: 1,
+        windowId: 1,
+        index: 0,
+        url: 'https://www.youtube.com/',
+        title: 'YouTube Home',
+        active: true,
+      },
+      {
+        id: 2,
+        windowId: 1,
+        index: 1,
+        url: 'https://www.youtube.com/watch?v=AAAAAAAAAAA',
+        title: 'Ctrl Long',
+      },
+      {
+        id: 3,
+        windowId: 1,
+        index: 2,
+        url: 'https://www.youtube.com/watch?v=BBBBBBBBBBB',
+        title: 'Medium',
+      },
+      {
+        id: 4,
+        windowId: 1,
+        index: 3,
+        url: 'https://www.youtube.com/watch?v=CCCCCCCCCCC',
+        title: 'Short',
+      },
+    ]);
+    const durations = new Map<string, number | null>([
+      ['AAAAAAAAAAA', 3600],
+      ['BBBBBBBBBBB', 600],
+      ['CCCCCCCCCCC', 120],
+    ]);
+
+    const result = await sortWindowYouTubeTabs({
+      windowId: 1,
+      order: 'asc',
+      durations,
+      excludedTabIds: new Set([2]),
+      api: fake.api,
+    });
+
+    expect(result.movedTabs).toBeGreaterThan(0);
+    expect(fake.moves.some((m) => m.tabId === 2)).toBe(false);
+    // Tab 2 (Ctrl+clicked 60-min video) remains at index 1; only tabs 3 & 4 swap slots.
+    expect(fake.orderOf(1)).toEqual([1, 2, 4, 3]);
   });
 });

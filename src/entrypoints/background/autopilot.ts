@@ -26,24 +26,35 @@ import { tabUrl } from '@/core/duplicates';
 import { compileMatcher } from '@/core/patterns';
 import { scoreTabs, type ScoredTab } from '@/core/scoring';
 import { DAY, HOUR, MINUTE } from '@/core/time';
-import { NO_GROUP_ID, STARTUP_GRACE_MS, type Settings, type TabInfo } from '@/core/types';
+import {
+  isBackgroundOpenedTab,
+  NO_GROUP_ID,
+  STARTUP_GRACE_MS,
+  type Settings,
+  type TabInfo,
+} from '@/core/types';
 import { parseUrl, unwrapSuspendedUrl } from '@/core/url';
 import { eligibleLikedYouTubeTabs, extractYouTubeVideoId } from '@/core/youtube';
 import { caps, type Capabilities } from '@/platform/capabilities';
 import {
   aiBgCooldownUntilItem,
   aiBusyUntilItem,
+  bgOpenedTabsItem,
   duplicateWhitelistItem,
   keepsItem,
+  manualMovedTabsItem,
   onBackgroundAiPreempt,
   organizeSnoozeUntilItem,
   protectedDomainsItem,
   readAiProposalState,
+  readExcludedOrganizeTabIds,
   readGuardState,
   readScoringInputs,
   readSettings,
+  recordManualMoveIfUser,
   saveAiProposalState,
   settingsItem,
+  updateTabIdSet,
   withAiLock,
   ytLikedCheckedAtItem,
 } from '@/platform/storage';
@@ -118,13 +129,6 @@ interface BackgroundLanguageModelApi {
   ): Promise<BackgroundLanguageModelSession>;
 }
 
-function backgroundLanguageModel(): BackgroundLanguageModelApi | undefined {
-  const found = (globalThis as { LanguageModel?: BackgroundLanguageModelApi }).LanguageModel;
-  return typeof found?.availability === 'function' && typeof found.create === 'function'
-    ? found
-    : undefined;
-}
-
 const EMPTY_AI = { proposal: null, signature: '' } as const;
 const EMPTY_REPORT: AutopilotReport = { closedTabs: 0, closedWindows: 0, groupedWindows: 0 };
 const readZero = (item: { getValue(): Promise<number> }): Promise<number> =>
@@ -132,9 +136,11 @@ const readZero = (item: { getValue(): Promise<number> }): Promise<number> =>
 const isBlocked = (
   state: { readonly graceUntil?: number; readonly pausedUntil?: number },
   at: number,
-): boolean => (state.graceUntil ?? 0) > at || (state.pausedUntil ?? 0) > at;
+): boolean => Math.max(state.graceUntil ?? 0, state.pausedUntil ?? 0) > at;
 const isTopicAiWindows = (s: Settings): boolean =>
   !s.useTabGroups && s.autoOrganizeMode === 'topic' && s.useOnDeviceAi;
+const readExcluded = (s: Settings): Promise<ReadonlySet<number> | undefined> =>
+  readExcludedOrganizeTabIds(s).catch(() => undefined);
 const runOrganize = async (
   s: Settings,
   focusedWindowId: number | undefined,
@@ -142,6 +148,7 @@ const runOrganize = async (
   proposal?: GroupProposal,
   proposalSignature?: string,
   knownTabs?: readonly TabInfo[],
+  excludedTabIds?: ReadonlySet<number>,
 ) => {
   let youTubeSort: YouTubeSortOptions | undefined;
   if (s.sortYouTubeByDuration) {
@@ -159,6 +166,7 @@ const runOrganize = async (
     proposal,
     proposalSignature,
     youTubeSort,
+    excludedTabIds,
   });
 };
 
@@ -203,9 +211,19 @@ export function registerAutopilot(options: AutopilotOptions = {}): Autopilot {
     await aiBgCooldownUntilItem.setValue(now() + BG_AI_COOLDOWN_MS).catch(ignore);
   }
 
-  async function refreshAiInBackground(focusedId?: number, refreshEveryTab = false): Promise<void> {
+  async function refreshAiInBackground(
+    focusedId?: number,
+    refreshEveryTab = false,
+    excludedTabIds?: ReadonlySet<number>,
+  ): Promise<void> {
     if (bgAiInFlight) return;
-    const modelApi = capabilities.promptApi ? backgroundLanguageModel() : undefined;
+    const lm = (globalThis as { LanguageModel?: BackgroundLanguageModelApi }).LanguageModel;
+    const modelApi =
+      capabilities.promptApi &&
+      typeof lm?.availability === 'function' &&
+      typeof lm.create === 'function'
+        ? lm
+        : undefined;
     if (modelApi === undefined) return;
 
     const [cooldownUntil, busyUntil] = await Promise.all([
@@ -219,7 +237,7 @@ export function registerAutopilot(options: AutopilotOptions = {}): Autopilot {
       readAiProposalState().catch(() => EMPTY_AI),
     ]);
     const movable = allTabs.filter(
-      (tab) => !tab.incognito && tab.windowId !== NO_WINDOW && isMovableTab(tab),
+      (tab) => !tab.incognito && tab.windowId !== NO_WINDOW && isMovableTab(tab, excludedTabIds),
     );
     if (movable.length < 2) return;
     const signature = movableTabsSignature(movable);
@@ -258,7 +276,7 @@ export function registerAutopilot(options: AutopilotOptions = {}): Autopilot {
       try {
         const result = await promptBackgroundProposal(modelApi, movable, bgController.signal);
         if (bgController.signal.aborted) return;
-        if (result === null || result.groups.length === 0) {
+        if (result === null) {
           await setBgCooldown();
           return;
         }
@@ -267,9 +285,7 @@ export function registerAutopilot(options: AutopilotOptions = {}): Autopilot {
         restored = result;
       } catch {
         // Yielding to the foreground side panel is normal, not a failure cooldown.
-        if (!bgController.signal.aborted) {
-          await setBgCooldown();
-        }
+        if (!bgController.signal.aborted) await setBgCooldown();
       } finally {
         unsubPreempt();
         clearInterval(heartbeat);
@@ -289,15 +305,24 @@ export function registerAutopilot(options: AutopilotOptions = {}): Autopilot {
         readZero(organizeSnoozeUntilItem),
         focusedWindow(),
       ]);
+      const at = now();
       if (
-        isBlocked(guardState, now()) ||
+        isBlocked(guardState, at) ||
         !latest.autoOrganize ||
         !isTopicAiWindows(latest) ||
-        snoozeUntil > now()
+        snoozeUntil > at
       ) {
         return;
       }
-      await runOrganize(latest, liveFocusedId ?? focusedId, now(), proposal, signature);
+      await runOrganize(
+        latest,
+        liveFocusedId ?? focusedId,
+        at,
+        proposal,
+        signature,
+        undefined,
+        await readExcluded(latest),
+      );
     });
   }
 
@@ -327,12 +352,13 @@ export function registerAutopilot(options: AutopilotOptions = {}): Autopilot {
         focusedWindowId: focusedId,
       });
 
-      const forgottenIds = new Set<number>();
-      if (scoring.windows.length > 1) {
-        for (const win of scoring.windows) {
-          if (win.forgotten && win.windowId !== focusedId) forgottenIds.add(win.windowId);
-        }
-      }
+      const forgottenIds = new Set(
+        scoring.windows.length > 1
+          ? scoring.windows
+              .filter((win) => win.forgotten && win.windowId !== focusedId)
+              .map((win) => win.windowId)
+          : [],
+      );
 
       for (const windowId of forgottenIds) {
         const archived = await closeWindow(windowId, tabs, at, { capabilities });
@@ -341,24 +367,22 @@ export function registerAutopilot(options: AutopilotOptions = {}): Autopilot {
 
       const byId = new Map(tabs.map((tab) => [tab.id, tab]));
       const staleMs = Math.max(1, settings.staleDays) * DAY;
-      const closePairs = scoring.tabs.flatMap((scored) => {
-        if (forgottenIds.has(scored.windowId)) return [];
+      const toClose: TabInfo[] = [];
+      const closingIds = new Set<number>();
+      const dupKeptIds: number[] = [];
+      for (const scored of scoring.tabs) {
+        if (forgottenIds.has(scored.windowId)) continue;
         const tab = byId.get(scored.tabId);
-        return tab !== undefined && isSafeToAutoClose(tab, scored, settings, staleMs)
-          ? [[tab, scored] as const]
-          : [];
-      });
-      const toClose = closePairs.map(([tab]) => tab);
+        if (tab === undefined || !isSafeToAutoClose(tab, scored, settings, staleMs)) continue;
+        toClose.push(tab);
+        closingIds.add(tab.id);
+        for (const r of scored.reasons) if (r.code === 'duplicate') dupKeptIds.push(r.keptTabId);
+      }
 
       if (toClose.length > 0) {
-        const closingIds = new Set(toClose.map((tab) => tab.id));
         let keptToActivate: TabInfo | undefined;
-        for (const [, scored] of closePairs) {
-          for (const r of scored.reasons) {
-            if (r.code === 'duplicate' && !closingIds.has(r.keptTabId)) {
-              keptToActivate = byId.get(r.keptTabId) ?? keptToActivate;
-            }
-          }
+        for (const id of dupKeptIds) {
+          if (!closingIds.has(id)) keptToActivate = byId.get(id) ?? keptToActivate;
         }
         closedTabs = (await closeTabs(toClose, at, { reason: 'manual', capabilities })).length;
         if (keptToActivate !== undefined) {
@@ -375,7 +399,7 @@ export function registerAutopilot(options: AutopilotOptions = {}): Autopilot {
             protectedSites: inputs.protectedSites,
             keeps: inputs.keeps,
             now: at,
-            excludeTabIds: new Set(toClose.map((tab) => tab.id)),
+            excludeTabIds: closingIds,
             excludeWindowIds: forgottenIds,
           });
           if (candidates.length > 0) {
@@ -405,7 +429,10 @@ export function registerAutopilot(options: AutopilotOptions = {}): Autopilot {
         return { closedTabs, closedWindows, groupedWindows };
       }
       const useAiWindows = isTopicAiWindows(settings);
-      const aiState = useAiWindows ? await readAiProposalState().catch(() => EMPTY_AI) : EMPTY_AI;
+      const [aiState, excludedTabIds] = await Promise.all([
+        useAiWindows ? readAiProposalState().catch(() => EMPTY_AI) : EMPTY_AI,
+        readExcluded(settings),
+      ]);
       const winResult = await runOrganize(
         settings,
         focusedId,
@@ -413,17 +440,56 @@ export function registerAutopilot(options: AutopilotOptions = {}): Autopilot {
         aiState.proposal ?? undefined,
         aiState.signature,
         closedTabs === 0 && closedWindows === 0 ? queriedTabs : undefined,
+        excludedTabIds,
       );
       groupedWindows = winResult.windowsCount;
       if (useAiWindows) {
-        void refreshAiInBackground(focusedId, settings.aiRefreshEveryTab).catch(ignore);
+        void refreshAiInBackground(focusedId, settings.aiRefreshEveryTab, excludedTabIds).catch(
+          ignore,
+        );
       }
     }
 
     return { closedTabs, closedWindows, groupedWindows };
   }
 
-  browser.tabs.onCreated.addListener(schedule);
+  const trackedTabSets = [bgOpenedTabsItem, manualMovedTabsItem];
+  const editTracked = (fn: (ids: Set<number>) => boolean): void => {
+    for (const item of trackedTabSets) void updateTabIdSet(item, fn).catch(ignore);
+  };
+  const onManualMove = (tabId: number): void => {
+    void recordManualMoveIfUser(tabId, Date.now()).catch(ignore);
+  };
+
+  browser.tabs.onCreated.addListener(
+    (tab?: { id?: number; active?: boolean; openerTabId?: number; incognito?: boolean }) => {
+      if (tab !== undefined && isBackgroundOpenedTab(tab)) {
+        void updateTabIdSet(
+          bgOpenedTabsItem,
+          (ids) => !ids.has(tab.id!) && (ids.add(tab.id!), true),
+        ).catch(ignore);
+      }
+      schedule();
+    },
+  );
+  const listen = <Args extends unknown[]>(
+    event: { addListener(fn: (...args: Args) => void): void } | undefined,
+    fn: (...args: Args) => void,
+  ): void => {
+    try {
+      event?.addListener(fn);
+    } catch {
+      // Some test doubles expose unimplemented tab events whose `addListener` throws.
+    }
+  };
+  listen(browser.tabs.onMoved, onManualMove);
+  listen(browser.tabs.onAttached, onManualMove);
+  browser.tabs.onRemoved.addListener((tabId: number) => {
+    editTracked((ids) => ids.delete(tabId));
+  });
+  listen(browser.tabs.onReplaced, (addedTabId: number, removedTabId: number) => {
+    editTracked((ids) => ids.delete(removedTabId) && (ids.add(addedTabId), true));
+  });
   browser.tabs.onUpdated.addListener(
     (_tabId: number, change: { status?: string; title?: string }) => {
       if (change.status === 'complete' || change.title !== undefined) schedule();
@@ -433,12 +499,11 @@ export function registerAutopilot(options: AutopilotOptions = {}): Autopilot {
   watchLocalKeys(WATCHED_ITEMS, (changes) => {
     // When only `useOnDeviceAi` changed, the side panel handles running the on-device model
     // directly; avoid firing a competing heuristic sweep on top of it.
-    if (
-      Object.keys(changes).length === 1 &&
-      'settings' in changes &&
-      onlyAiToggleChanged(changes.settings)
-    ) {
-      return;
+    if (Object.keys(changes).length === 1 && 'settings' in changes) {
+      const a = changes.settings?.oldValue as Record<string, unknown> | undefined;
+      const b = changes.settings?.newValue as Record<string, unknown> | undefined;
+      const norm = (o: Record<string, unknown>) => JSON.stringify({ ...o, useOnDeviceAi: false });
+      if (a && b && a.useOnDeviceAi !== b.useOnDeviceAi && norm(a) === norm(b)) return;
     }
     schedule();
   });
@@ -452,6 +517,7 @@ export function registerAutopilot(options: AutopilotOptions = {}): Autopilot {
   // Use a durable alarm rather than `setTimeout` so an MV3 service worker suspended during
   // the 15 s startup grace window still runs its post-restore sweep on time (invariant 6).
   browser.runtime.onStartup.addListener(() => {
+    editTracked((ids) => ids.size > 0 && (ids.clear(), true));
     void alarmsApi()
       .create(STARTUP_ALARM_NAME, { when: now() + STARTUP_ALARM_DELAY_MS })
       ?.catch(() => {
@@ -516,16 +582,15 @@ async function promptBackgroundProposal(
   const destroySession = onceDestroy(session);
   preemptSignal.addEventListener('abort', destroySession, { once: true });
 
-  const canClone = typeof session.clone === 'function';
   const runOnSession = (input: string, clone: boolean): Promise<string> =>
     withAbortTimeout(BG_AI_TIMEOUT_MS, preemptSignal, async (s) => {
-      const cloned = clone && canClone ? await session.clone!({ signal: s }) : undefined;
-      const stop = cloned === undefined ? destroySession : onceDestroy(cloned);
-      if (cloned !== undefined) s.addEventListener('abort', stop, { once: true });
+      const cloned = clone && session.clone ? await session.clone({ signal: s }) : undefined;
+      const stop = cloned ? onceDestroy(cloned) : destroySession;
+      if (cloned) s.addEventListener('abort', stop, { once: true });
       try {
         return await runBgPrompt(cloned ?? session, input, s, stop);
       } finally {
-        if (cloned !== undefined) {
+        if (cloned) {
           s.removeEventListener('abort', stop);
           stop();
         }
@@ -541,7 +606,6 @@ async function promptBackgroundProposal(
     const useClone = batches.length > 1;
     const drafts: AiDraft[] = [];
     const claimed = new Set<number>();
-    let answered = 0;
 
     const askBatch = async (batch: readonly TabInfo[]): Promise<void> => {
       if (preemptSignal.aborted || batch.length === 0) return;
@@ -568,7 +632,6 @@ async function promptBackgroundProposal(
         minClusterTabs: 2,
       });
       if (!verdict.ok) return;
-      answered += 1;
 
       for (const draft of verdict.drafts) {
         const tabIds = draft.tabIds
@@ -585,7 +648,7 @@ async function promptBackgroundProposal(
       if (preemptSignal.aborted) return null;
     }
 
-    if (answered === 0 || drafts.length === 0) return null;
+    if (drafts.length === 0) return null;
     const position = new Map(movable.map((tab, at) => [tab.id, at]));
     const ungrouped = movable.filter((tab) => !claimed.has(tab.id)).map((tab) => tab.id);
     const assembled = assembleAiProposal(drafts, ungrouped, position, [1], BG_AI_MAX_GROUPS);
@@ -665,15 +728,6 @@ export function isSafeToAutoClose(
   if (scored.primaryReason === 'blank') return scored.idleMs > HOUR;
   if (scored.primaryReason === 'duplicate') return settings.guard.mode === 'auto';
   return scored.idleMs >= staleMs;
-}
-
-function onlyAiToggleChanged(
-  change: { oldValue?: unknown; newValue?: unknown } | undefined,
-): boolean {
-  const a = change?.oldValue as Record<string, unknown> | undefined;
-  const b = change?.newValue as Record<string, unknown> | undefined;
-  const norm = (o: Record<string, unknown>) => JSON.stringify({ ...o, useOnDeviceAi: false });
-  return !!a && !!b && a.useOnDeviceAi !== b.useOnDeviceAi && norm(a) === norm(b);
 }
 
 const failed = backgroundError('autopilot');

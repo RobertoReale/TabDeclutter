@@ -219,4 +219,18 @@ describe('planNativeTabGroups', () => {
       { key: 'overlap', allTabIds: [4] },
     ]);
   });
+
+  it('silently excludes tabs listed in excludedTabIds without counting them as skipped', () => {
+    const tabs = [
+      makeTab(1, { windowId: 1 }),
+      makeTab(2, { windowId: 1 }),
+      makeTab(3, { windowId: 2 }),
+    ];
+    const plan = planNativeTabGroups([makeCluster('topic', [1, 2, 3])], tabs, 1, new Set([2]));
+
+    expect(plan.skipped).toBe(0);
+    expect(plan.items).toHaveLength(1);
+    expect(plan.items[0]?.allTabIds).toEqual([1, 3]);
+    expect(plan.items[0]?.groupTabIds).toEqual([1, 3]);
+  });
 });

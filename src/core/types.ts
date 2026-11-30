@@ -192,6 +192,17 @@ export interface Settings {
   autoDeclutter: boolean;
   /** Automatically organize windows and tabs in the background. */
   autoOrganize: boolean;
+  /**
+   * Leave tabs opened in the background from another tab (e.g. Ctrl+click, Cmd+click,
+   * middle-click, or "Open link in new tab") out of automatic and manual organization for the
+   * entire browser session.
+   */
+  skipBackgroundOpenedTabs: boolean;
+  /**
+   * Leave tabs that the user manually dragged/reordered into a position or window out of
+   * automatic and manual organization for the entire browser session.
+   */
+  skipManuallyMovedTabs: boolean;
   /** Which grouping criterion `autoOrganize` uses (`'site'` or `'topic'`). */
   autoOrganizeMode: 'site' | 'topic';
   /** Whether to merge scattered windows into one sorted window, or split topics into dedicated windows. */
@@ -245,6 +256,8 @@ export const DEFAULT_SETTINGS: Settings = {
   // so installing the extension never closes tabs or merges windows before the user answers §17.
   autoDeclutter: false,
   autoOrganize: false,
+  skipBackgroundOpenedTabs: false,
+  skipManuallyMovedTabs: false,
   autoOrganizeMode: 'site',
   autoWindowMode: 'merge-windows',
   useTabGroups: false,
@@ -360,3 +373,19 @@ export const EXEMPTION_TTL_MS = 10_000;
 
 /** No automatic close in the first seconds after the browser starts (PLAN.md §8.6). */
 export const STARTUP_GRACE_MS = 15_000;
+
+/**
+ * Whether a newly created tab was opened in the background from another tab (e.g. Ctrl+click,
+ * Cmd+click, middle-click, or "Open link in new tab"): inactive at creation, carrying an
+ * `openerTabId`, and not incognito.
+ */
+export function isBackgroundOpenedTab(tab: {
+  readonly id?: number;
+  readonly active?: boolean;
+  readonly openerTabId?: number;
+  readonly incognito?: boolean;
+}): boolean {
+  return (
+    tab.id !== undefined && tab.active === false && tab.openerTabId !== undefined && !tab.incognito
+  );
+}

@@ -57,15 +57,12 @@ export interface ReconcileOptions {
  */
 export function isTabActivity(value: unknown): value is TabActivity {
   if (typeof value !== 'object' || value === null) return false;
-  const record = value as Partial<TabActivity>;
+  const r = value as Partial<TabActivity>;
   return (
-    typeof record.tabId === 'number' &&
-    typeof record.url === 'string' &&
-    isTime(record.createdAt) &&
-    isTime(record.lastActiveAt) &&
-    isTime(record.activations) &&
-    isTime(record.foregroundMs) &&
-    (record.bootstrappedAt === undefined || isTime(record.bootstrappedAt))
+    typeof r.tabId === 'number' &&
+    typeof r.url === 'string' &&
+    [r.createdAt, r.lastActiveAt, r.activations, r.foregroundMs].every(isTime) &&
+    (r.bootstrappedAt === undefined || isTime(r.bootstrappedAt))
   );
 }
 
@@ -105,7 +102,10 @@ export function reconcileActivity(
   options: ReconcileOptions,
 ): ReconcileResult {
   const byUrl = new Map<string, TabActivity[]>();
-  for (const record of records(saved)) {
+  const savedRecords = Object.values(saved)
+    .filter((r): r is TabActivity => isTabActivity(r) && r.url !== '')
+    .sort((a, b) => a.createdAt - b.createdAt || a.tabId - b.tabId);
+  for (const record of savedRecords) {
     const key = unwrapSuspendedUrl(record.url);
     const sameUrl = byUrl.get(key);
     if (sameUrl === undefined) byUrl.set(key, [record]);
@@ -117,12 +117,12 @@ export function reconcileActivity(
   let invented = 0;
   let used = 0;
 
-  for (const tab of [...tabs].sort(inWindowOrder)) {
+  const sortedTabs = [...tabs].sort(
+    (a, b) => a.windowId - b.windowId || a.index - b.index || a.id - b.id,
+  );
+  for (const tab of sortedTabs) {
     const effectiveUrl = unwrapSuspendedUrl(tab.url);
-    // An empty URL is "the browser did not say", not something two tabs have in common.
     const byUrlRecord = effectiveUrl === '' ? undefined : byUrl.get(effectiveUrl)?.shift();
-    // The saved copy of a tab Firefox restored itself is spent either way: the session
-    // value is the same record, so the tabs behind this one must get the other records.
     if (byUrlRecord !== undefined) used += 1;
 
     const restored = options.fromSession?.[tab.id];
@@ -139,15 +139,6 @@ export function reconcileActivity(
   return { activity, matched, invented, dropped: Object.keys(saved).length - used };
 }
 
-/**
- * First run (`runtime.onInstalled`): a record for every tab that has none, keeping the
- * ones that already exist.
- *
- * Tab ids are still valid here — the extension was installed or updated, the browser did
- * not restart — so a record is recognised by its id and no URL matching is needed. An
- * update therefore keeps what the previous version observed, and records left behind by
- * tabs that have since been closed are dropped.
- */
 export function bootstrapActivity(
   saved: ActivityStore,
   tabs: readonly ReconcileTab[],
@@ -169,17 +160,4 @@ export function bootstrapActivity(
   }
 
   return { activity, matched, invented, dropped: Object.keys(saved).length - matched };
-}
-
-/** The saved records, oldest first, so the oldest tab of a URL gets the oldest record. */
-function records(saved: ActivityStore): TabActivity[] {
-  return Object.values(saved)
-    .filter(isTabActivity)
-    .filter((record) => record.url !== '')
-    .sort((a, b) => a.createdAt - b.createdAt || a.tabId - b.tabId);
-}
-
-/** Left to right, window by window: the order the user sees (PLAN.md §6.1). */
-function inWindowOrder(a: ReconcileTab, b: ReconcileTab): number {
-  return a.windowId - b.windowId || a.index - b.index || a.id - b.id;
 }
