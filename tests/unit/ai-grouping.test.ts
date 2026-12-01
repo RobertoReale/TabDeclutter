@@ -1078,11 +1078,7 @@ describe('more than one batch of tabs', () => {
         'Calcolo derivata asintoto obliquo - Google Gemini',
       ),
       tab(9, 'https://lms.uni.example/course/1', '101204 Analisi matematica appunti - UniLMS'),
-      tab(
-        10,
-        'https://lms.uni.example/course/2',
-        '101204 Analisi matematica prove esame - UniLMS',
-      ),
+      tab(10, 'https://lms.uni.example/course/2', '101204 Analisi matematica prove esame - UniLMS'),
       tab(
         11,
         'https://lms.uni.example/course/3',
